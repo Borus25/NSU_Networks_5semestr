@@ -651,28 +651,64 @@ func TestSlowDNSDoesNotBlockOthers(t *testing.T) {
 }
 
 func TestClientLeavesDuringDNS(t *testing.T) {
-	env := startProxy(t, func(o *Options) { o.DNSTimeout = 200 * time.Millisecond })
-	env.dns.set(func(string, int64) (netip.Addr, dnsmessage.RCode, bool) {
-		return netip.Addr{}, 0, true
+	const dnsTimeout = 200 * time.Millisecond
+
+	env := startProxy(t, func(o *Options) {
+		o.DNSTimeout = dnsTimeout
+		o.DNSAttempts = 3
 	})
+
+	firstQuery := make(chan struct{}, 1)
+	env.dns.set(func(name string, n int64) (netip.Addr, dnsmessage.RCode, bool) {
+		if name == "gone.test" && n == 1 {
+			firstQuery <- struct{}{}
+		}
+		return netip.Addr{}, 0, true // Не отвечаем: запрос останется в pending.
+	})
+
 	c := dialProxy(t, env)
-	c.Write(append([]byte{5, 1, 0}, connectDomain("gone.test", 80)...))
-	readN(t, c, 2)
-	c.Close()
+	defer c.Close()
+
+	msg := append([]byte{5, 1, 0}, connectDomain("gone.test", 80)...)
+	if _, err := c.Write(msg); err != nil {
+		t.Fatalf("write SOCKS greeting and CONNECT: %v", err)
+	}
+
+	if got := readN(t, c, 2); !bytes.Equal(got, []byte{5, 0}) {
+		t.Fatalf("method reply = %x, want 0500", got)
+	}
+
+	select {
+	case <-firstQuery:
+		// DNS-запрос уже отправлен; теперь проверяем его отмену.
+	case <-time.After(2 * time.Second):
+		t.Fatal("DNS server did not receive the first query")
+	}
+
+	if err := c.SetLinger(0); err != nil {
+		t.Fatalf("set abortive TCP close: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("abort client connection: %v", err)
+	}
 
 	deadline := time.After(2 * time.Second)
 	for {
 		select {
 		case e := <-env.events:
-			if e.Kind == EventClosed {
-				time.Sleep(800 * time.Millisecond) // past all retries
-				if q := env.dns.queries.Load(); q > 1 {
-					t.Fatalf("query kept retrying after cancel: %d", q)
-				}
-				return
+			if e.Kind != EventClosed {
+				continue
 			}
+
+			// Если DNS не отменён, за это время успеют пройти все повторы.
+			time.Sleep(4 * dnsTimeout)
+			if got := env.dns.queries.Load(); got != 1 {
+				t.Fatalf("DNS queries after client reset = %d, want exactly 1", got)
+			}
+			return
+
 		case <-deadline:
-			t.Fatal("session not closed")
+			t.Fatal("session did not close after client reset")
 		}
 	}
 }

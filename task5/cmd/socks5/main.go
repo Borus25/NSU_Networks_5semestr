@@ -15,7 +15,7 @@ import (
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, "socks5:", err)
+		_, _ = fmt.Fprintln(os.Stderr, "socks5:", err)
 		os.Exit(1)
 	}
 }
@@ -31,11 +31,24 @@ func run(args []string) error {
 		DNS:    cfg.DNS,
 	}
 	if cfg.Verbose {
-		// Synchronous stderr writes: handy for debugging, but disabled by
-		// default because a stalled terminal would stall the event loop.
-		opts.Logf = func(format string, a ...any) {
-			fmt.Fprintf(os.Stderr, "%s "+format+"\n",
-				append([]any{time.Now().Format("15:04:05.000")}, a...)...)
+		lines := make(chan string, 256)
+		defer close(lines)
+
+		go func() {
+			for line := range lines {
+				_, _ = fmt.Fprintln(os.Stderr, line)
+			}
+		}()
+
+		opts.Logf = func(format string, args ...any) {
+			line := time.Now().Format("15:04:05.000") + " " +
+				fmt.Sprintf(format, args...)
+
+			select {
+			case lines <- line:
+			default:
+				// Очередь полна: пропускаем отладочную запись.
+			}
 		}
 	}
 

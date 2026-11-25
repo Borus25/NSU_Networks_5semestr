@@ -15,16 +15,16 @@ func newListener(addr netip.AddrPort, backlog int) (int, error) {
 	if err != nil {
 		return -1, err
 	}
-	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
-		unix.Close(fd)
+	if err = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1); err != nil {
+		_ = unix.Close(fd)
 		return -1, err
 	}
-	if err := unix.Bind(fd, toSockaddr(addr)); err != nil {
-		unix.Close(fd)
+	if err = unix.Bind(fd, toSockaddr(addr)); err != nil {
+		_ = unix.Close(fd)
 		return -1, err
 	}
-	if err := unix.Listen(fd, backlog); err != nil {
-		unix.Close(fd)
+	if err = unix.Listen(fd, backlog); err != nil {
+		_ = unix.Close(fd)
 		return -1, err
 	}
 	return fd, nil
@@ -38,8 +38,8 @@ func newUDPConnected(peer netip.AddrPort) (int, error) {
 	if err != nil {
 		return -1, err
 	}
-	if err := unix.Connect(fd, toSockaddr(peer)); err != nil {
-		unix.Close(fd)
+	if err = unix.Connect(fd, toSockaddr(peer)); err != nil {
+		_ = unix.Close(fd)
 		return -1, err
 	}
 	return fd, nil
@@ -61,7 +61,7 @@ func startConnect(dst netip.AddrPort) (fd int, done bool, err error) {
 	case errors.Is(err, unix.EINPROGRESS) || errors.Is(err, unix.EINTR):
 		return fd, false, nil
 	default:
-		unix.Close(fd)
+		_ = unix.Close(fd)
 		return -1, false, err
 	}
 }
@@ -109,14 +109,14 @@ func connectErrorToRep(err error) byte {
 	if !errors.As(err, &errno) {
 		return repGeneralFailure
 	}
-	switch errno {
-	case unix.ECONNREFUSED:
+	switch {
+	case errors.Is(errno, unix.ECONNREFUSED):
 		return repConnectionRefused
-	case unix.ENETUNREACH, unix.ENETDOWN:
+	case errors.Is(errno, unix.ENETUNREACH), errors.Is(errno, unix.ENETDOWN):
 		return repNetworkUnreachable
-	case unix.EHOSTUNREACH, unix.EHOSTDOWN, unix.ETIMEDOUT:
+	case errors.Is(errno, unix.EHOSTUNREACH), errors.Is(errno, unix.EHOSTDOWN), errors.Is(errno, unix.ETIMEDOUT):
 		return repHostUnreachable
-	case unix.EACCES, unix.EPERM:
+	case errors.Is(errno, unix.EACCES), errors.Is(errno, unix.EPERM):
 		return repNotAllowed
 	}
 	return repGeneralFailure

@@ -49,6 +49,35 @@ const (
 	stLinger
 )
 
+const (
+	hupRetryDelay = 10 * time.Millisecond
+)
+
+func (s *session) backoffOnHUP(revents int16, retryAt *time.Time) func() {
+	if revents&unix.POLLHUP == 0 {
+		return func() {}
+	}
+
+	state := s.state
+	c2r, r2c := s.c2r.Len(), s.r2c.Len()
+	up, down := s.bytesUp, s.bytesDown
+	clientEOF, remoteEOF := s.clientEOF, s.remoteEOF
+	clientShut, remoteShut := s.clientShut, s.remoteShut
+
+	return func() {
+		if s.closed ||
+			s.state != state ||
+			s.c2r.Len() != c2r || s.r2c.Len() != r2c ||
+			s.bytesUp != up || s.bytesDown != down ||
+			s.clientEOF != clientEOF || s.remoteEOF != remoteEOF ||
+			s.clientShut != clientShut || s.remoteShut != remoteShut {
+			return
+		}
+
+		*retryAt = s.srv.now.Add(hupRetryDelay)
+	}
+}
+
 func (st sessionState) String() string {
 	return [...]string{"greeting", "request", "resolving", "connecting", "relay", "closing", "linger"}[st]
 }
@@ -88,6 +117,9 @@ type session struct {
 	bytesUp   uint64
 	bytesDown uint64
 	closed    bool
+
+	clientPollAfter time.Time
+	remotePollAfter time.Time
 }
 
 // ---------------------------------------------------------------------
@@ -98,13 +130,17 @@ type session struct {
 // means "do not poll this fd at all": with level-triggered poll, keeping
 // an fd whose POLLHUP is permanently set would wake us forever.
 func (s *session) clientEvents() int16 {
+	if s.srv.now.Before(s.clientPollAfter) {
+		return 0
+	}
+
 	var ev int16
 	switch s.state {
-	case stGreeting, stRequest, stResolving, stConnecting:
+	case stGreeting, stRequest:
 		if s.c2r.Free() > 0 {
 			ev |= unix.POLLIN
 		}
-	case stRelay:
+	case stResolving, stConnecting, stRelay:
 		if !s.clientEOF && s.c2r.Free() > 0 {
 			ev |= unix.POLLIN
 		}
@@ -118,6 +154,9 @@ func (s *session) clientEvents() int16 {
 }
 
 func (s *session) remoteEvents() int16 {
+	if s.srv.now.Before(s.remotePollAfter) {
+		return 0
+	}
 	if s.remote < 0 {
 		return 0
 	}
@@ -142,6 +181,9 @@ func (s *session) remoteEvents() int16 {
 // ---------------------------------------------------------------------
 
 func (s *session) onClientEvent(revents int16) {
+	if revents&unix.POLLHUP != 0 {
+		defer s.backoffOnHUP(revents, &s.clientPollAfter)()
+	}
 	if revents&unix.POLLNVAL != 0 {
 		s.close("client fd invalid")
 		return
@@ -174,7 +216,10 @@ func (s *session) readClient() {
 	}
 	if n == 0 {
 		s.clientEOF = true
-		if s.state != stRelay {
+		if s.state == stResolving || s.state == stConnecting {
+			s.clientEOF = true
+			return
+		} else if s.state != stRelay {
 			// The client gave up before the tunnel existed.
 			s.close("client closed during " + s.state.String())
 			return
@@ -302,9 +347,16 @@ func (s *session) onConnected() {
 	// Bytes pipelined by the client after CONNECT already count as upload.
 	s.bytesUp += uint64(s.c2r.Len())
 	s.flushToClient()
-	if !s.closed {
-		s.flushToRemote()
+	if s.closed {
+		return
 	}
+
+	s.flushToRemote()
+	if s.closed {
+		return
+	}
+
+	s.checkDone()
 }
 
 // flushToClient performs one write of r2c to the client and applies the
@@ -342,6 +394,9 @@ func (s *session) flushToClient() {
 // ---------------------------------------------------------------------
 
 func (s *session) onRemoteEvent(revents int16) {
+	if revents&unix.POLLHUP != 0 {
+		defer s.backoffOnHUP(revents, &s.remotePollAfter)()
+	}
 	if revents&unix.POLLNVAL != 0 {
 		s.close("remote fd invalid")
 		return

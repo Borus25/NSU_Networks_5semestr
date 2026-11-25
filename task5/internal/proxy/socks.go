@@ -86,7 +86,7 @@ func parseRequest(b []byte) (res parseResult, n int, req request, rep byte) {
 	if len(b) < 4 {
 		return parseNeedMore, 0, req, 0
 	}
-	if b[0] != socksVersion {
+	if b[0] != socksVersion || b[2] != 0x00 {
 		return parseBad, 0, req, 0
 	}
 	if b[1] != cmdConnect {

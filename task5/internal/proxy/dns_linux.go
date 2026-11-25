@@ -32,8 +32,8 @@ type resolver struct {
 
 	nextID  uint16
 	pending map[uint16]*dnsQuery
-	// sendQueue holds IDs whose datagram could not be sent yet (EAGAIN).
-	sendQueue []uint16
+	// sendQueue holds queries whose datagram could not be sent yet (EAGAIN).
+	sendQueue []*dnsQuery
 
 	readBuf [1500]byte // UDP replies without EDNS are at most 512 bytes
 
@@ -72,7 +72,9 @@ func newResolver(server netip.AddrPort, timeout time.Duration, attempts int, now
 	}, nil
 }
 
-func (r *resolver) close() { unix.Close(r.fd) }
+func (r *resolver) close() {
+	_ = unix.Close(r.fd)
+}
 
 // resolve registers a query for name. The answer arrives asynchronously
 // through onResolved; the function itself never waits.
@@ -91,7 +93,10 @@ func (r *resolver) resolve(s *session, domain string, now time.Time) (uint16, er
 
 	id := r.allocID()
 	msg := dnsmessage.Message{
-		Header: dnsmessage.Header{ID: id, RecursionDesired: true},
+		Header: dnsmessage.Header{
+			ID:               id,
+			RecursionDesired: true,
+		},
 		Questions: []dnsmessage.Question{{
 			Name:  name,
 			Type:  dnsmessage.TypeA,
@@ -134,7 +139,7 @@ func (r *resolver) send(q *dnsQuery, now time.Time) {
 	}
 	if err := r.write(q); isTemporary(err) {
 		q.queued = true
-		r.sendQueue = append(r.sendQueue, q.id)
+		r.sendQueue = append(r.sendQueue, q)
 	}
 	// Other write errors (e.g. ECONNREFUSED from a previous ICMP error)
 	// are treated as packet loss: the timeout will trigger a retry.
@@ -151,23 +156,23 @@ func (r *resolver) wantWrite() bool { return len(r.sendQueue) > 0 }
 // flush is called on POLLOUT and sends queued datagrams.
 func (r *resolver) flush() {
 	for len(r.sendQueue) > 0 {
-		q := r.pending[r.sendQueue[0]]
-		if q == nil { // cancelled meanwhile
-			r.sendQueue = r.sendQueue[1:]
-			continue
+		q := r.sendQueue[0]
+
+		if r.pending[q.id] == q && q.queued {
+			if err := r.write(q); isTemporary(err) {
+				return
+			}
+			q.queued = false
 		}
-		if err := r.write(q); isTemporary(err) {
-			return
-		}
-		q.queued = false
+
+		r.sendQueue[0] = nil
 		r.sendQueue = r.sendQueue[1:]
 	}
-	r.sendQueue = nil
 }
 
 // handleRead is called on POLLIN and drains available datagrams.
 func (r *resolver) handleRead() {
-	for i := 0; i < 64; i++ {
+	for range 64 {
 		n, err := unix.Read(r.fd, r.readBuf[:])
 		if err != nil {
 			// EAGAIN: nothing more. ECONNREFUSED: ICMP port unreachable
@@ -187,51 +192,114 @@ func (r *resolver) handleReply(b []byte) {
 	if err != nil || !h.Response {
 		return
 	}
+
 	q := r.pending[h.ID]
 	if q == nil {
-		return // unknown or already answered/cancelled
+		return
 	}
 
-	// Protect against stray datagrams that reuse an ID: the question
-	// must match what we asked.
 	question, err := p.Question()
-	if err != nil || question.Type != dnsmessage.TypeA ||
+	if err != nil ||
+		question.Type != dnsmessage.TypeA ||
+		question.Class != dnsmessage.ClassINET ||
 		!strings.EqualFold(question.Name.String(), q.name.String()) {
 		return
 	}
-	if err := p.SkipAllQuestions(); err != nil {
+
+	// После первого вопроса секция должна закончиться.
+	// nil означает, что есть второй вопрос; другая ошибка —
+	// что он заявлен, но его не удалось прочитать.
+	if err := p.SkipQuestion(); err != dnsmessage.ErrSectionDone {
 		return
 	}
 
-	ip, err := r.extractA(&p, h)
+	ip, err := r.extractA(&p, h, q.name)
 	r.finish(q, ip, err)
 }
 
-func (r *resolver) extractA(p *dnsmessage.Parser, h dnsmessage.Header) (netip.Addr, error) {
+func (r *resolver) extractA(p *dnsmessage.Parser, h dnsmessage.Header, requested dnsmessage.Name) (netip.Addr, error) {
 	if h.RCode != dnsmessage.RCodeSuccess {
-		return netip.Addr{}, fmt.Errorf("DNS: %s", h.RCode)
+		return netip.Addr{}, fmt.Errorf("DNS: response code %v", h.RCode)
 	}
+
+	addresses := make(map[string]netip.Addr)
+	aliases := make(map[string]string)
+	conflicts := make(map[string]bool)
+
 	for {
-		ah, err := p.AnswerHeader()
-		if err != nil {
-			break // ErrSectionDone or a broken packet
-		}
-		if ah.Type == dnsmessage.TypeA && ah.Class == dnsmessage.ClassINET {
-			a, err := p.AResource()
-			if err != nil {
-				break
-			}
-			return netip.AddrFrom4(a.A), nil
-		}
-		if err := p.SkipAnswer(); err != nil {
+		answer, err := p.AnswerHeader()
+		if err == dnsmessage.ErrSectionDone {
 			break
 		}
+		if err == nil {
+			owner := strings.ToLower(answer.Name.String())
+
+			switch {
+			case answer.Class == dnsmessage.ClassINET &&
+				answer.Type == dnsmessage.TypeA:
+				var a dnsmessage.AResource
+				a, err = p.AResource()
+				if err == nil {
+					if _, exists := addresses[owner]; !exists {
+						addresses[owner] = netip.AddrFrom4(a.A)
+					}
+				}
+
+			case answer.Class == dnsmessage.ClassINET &&
+				answer.Type == dnsmessage.TypeCNAME:
+				var cname dnsmessage.CNAMEResource
+				cname, err = p.CNAMEResource()
+				if err == nil {
+					target := strings.ToLower(cname.CNAME.String())
+					if prev, exists := aliases[owner]; exists && prev != target {
+						conflicts[owner] = true
+					} else {
+						aliases[owner] = target
+					}
+				}
+
+			default:
+				err = p.SkipAnswer()
+			}
+		}
+
+		if err != nil {
+			if h.Truncated {
+				// В усечённом ответе проверяем, достаточно ли
+				// уже полностью прочитанных записей.
+				break
+			}
+			return netip.Addr{}, fmt.Errorf("DNS: parse answer: %w", err)
+		}
 	}
-	// TC=1 without a usable address is a resolution error by the task spec.
-	if h.Truncated {
-		return netip.Addr{}, errors.New("DNS: truncated reply without A record")
+
+	name := strings.ToLower(requested.String())
+	visited := make(map[string]bool)
+
+	for {
+		if visited[name] {
+			return netip.Addr{}, fmt.Errorf("DNS: CNAME loop at %s", name)
+		}
+		visited[name] = true
+
+		if conflicts[name] {
+			return netip.Addr{}, fmt.Errorf("DNS: conflicting CNAME records for %s", name)
+		}
+
+		target, hasCNAME := aliases[name]
+		ip, hasAddress := addresses[name]
+
+		switch {
+		case hasCNAME && hasAddress:
+			return netip.Addr{}, fmt.Errorf("DNS: both CNAME and A for %s", name)
+		case hasCNAME:
+			name = target
+		case hasAddress:
+			return ip, nil
+		default:
+			return netip.Addr{}, errDNSNoRecord
+		}
 	}
-	return netip.Addr{}, errDNSNoRecord
 }
 
 func (r *resolver) finish(q *dnsQuery, ip netip.Addr, err error) {

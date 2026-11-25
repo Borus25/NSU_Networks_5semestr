@@ -41,6 +41,10 @@ type Server struct {
 	polls  []unix.PollFd
 	owners []owner
 
+	// Ближайший дедлайн сессий и пауз POLLHUP.
+	// Пересчитывается в buildPollSet перед каждым poll.
+	nextSessionWake time.Time
+
 	now     time.Time  // cached per loop iteration
 	scratch [4096]byte // sink for bytes discarded in stLinger
 }
@@ -79,7 +83,7 @@ func New(opts Options) (*Server, error) {
 
 	dns, err := newResolver(opts.DNS, opts.DNSTimeout, opts.DNSAttempts, now)
 	if err != nil {
-		unix.Close(lfd)
+		_ = unix.Close(lfd)
 		return nil, err
 	}
 
@@ -124,7 +128,7 @@ func (s *Server) Serve() error {
 		}
 
 		s.now = time.Now()
-		if err := s.dispatch(); err != nil {
+		if err = s.dispatch(); err != nil {
 			return err
 		}
 	}
@@ -134,6 +138,7 @@ func (s *Server) Serve() error {
 // is derived from state, so a socket asks for POLLOUT only while it has
 // pending output — that is what keeps the loop from busy-waiting.
 func (s *Server) buildPollSet() {
+	s.nextSessionWake = time.Time{}
 	s.polls = s.polls[:0]
 	s.owners = s.owners[:0]
 
@@ -148,6 +153,7 @@ func (s *Server) buildPollSet() {
 	s.add(s.dns.fd, dnsEv, owner{kind: ownDNS})
 
 	for _, sess := range s.sessions {
+		s.collectSessionWake(sess)
 		if ev := sess.clientEvents(); ev != 0 {
 			s.add(sess.client, ev, owner{kind: ownClient, s: sess})
 		}
@@ -155,6 +161,37 @@ func (s *Server) buildPollSet() {
 			s.add(sess.remote, ev, owner{kind: ownRemote, s: sess})
 		}
 	}
+}
+
+func (srv *Server) collectSessionWake(s *session) {
+	if s.closed {
+		return
+	}
+
+	srv.nextSessionWake = earlierDeadline(srv.nextSessionWake, s.deadline)
+
+	// Истёкшие паузы не являются таймерами: сокеты уже можно
+	// снова включить в poll. Иначе получим постоянный timeout=0.
+	if s.clientPollAfter.After(srv.now) {
+		srv.nextSessionWake = earlierDeadline(
+			srv.nextSessionWake, s.clientPollAfter,
+		)
+	}
+	if s.remotePollAfter.After(srv.now) {
+		srv.nextSessionWake = earlierDeadline(
+			srv.nextSessionWake, s.remotePollAfter,
+		)
+	}
+}
+
+func earlierDeadline(a, b time.Time) time.Time {
+	if b.IsZero() {
+		return a
+	}
+	if a.IsZero() || b.Before(a) {
+		return b
+	}
+	return a
 }
 
 func (s *Server) add(fd int, events int16, o owner) {
@@ -254,26 +291,15 @@ func (s *Server) fireTimers() {
 }
 
 // pollTimeout returns milliseconds until the nearest deadline, or -1.
-// It rounds UP: waking a little before a deadline would make the next
-// iteration find nothing expired and call poll with timeout 0 again.
+// buildPollSet must run first to populate nextSessionWake.
 func (s *Server) pollTimeout() int {
-	var next time.Time
-	consider := func(t time.Time) {
-		if !t.IsZero() && (next.IsZero() || t.Before(next)) {
-			next = t
-		}
-	}
-
+	next := s.nextSessionWake
 	if t, ok := s.dns.nextDeadline(); ok {
-		consider(t)
+		next = earlierDeadline(next, t)
 	}
-	for _, sess := range s.sessions {
-		consider(sess.deadline)
+	if s.acceptPausedUntil.After(s.now) {
+		next = earlierDeadline(next, s.acceptPausedUntil)
 	}
-	if s.now.Before(s.acceptPausedUntil) {
-		consider(s.acceptPausedUntil)
-	}
-
 	if next.IsZero() {
 		return -1
 	}
@@ -281,7 +307,12 @@ func (s *Server) pollTimeout() int {
 	if d <= 0 {
 		return 0
 	}
-	return int((d + time.Millisecond - 1) / time.Millisecond)
+	ms := 1 + (d-1)/time.Millisecond
+	const maxPollMS = 1<<31 - 1
+	if ms > maxPollMS {
+		return maxPollMS
+	}
+	return int(ms)
 }
 
 func (s *Server) closeAll() {
@@ -289,7 +320,7 @@ func (s *Server) closeAll() {
 		sess.close("server stopped")
 	}
 	s.dns.close()
-	unix.Close(s.listener)
+	_ = unix.Close(s.listener)
 }
 
 func (s *Server) logf(format string, args ...any) {

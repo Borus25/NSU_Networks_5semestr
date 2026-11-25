@@ -37,11 +37,15 @@ func (b *buffer) Consume(n int) {
 
 // Append copies p into the buffer. The caller must check Free first;
 // it is used only for short SOCKS replies.
+// Append adds all of p to the queue, or returns false without changing it.
 func (b *buffer) Append(p []byte) bool {
 	if len(p) > b.Free() {
 		return false
 	}
-	b.compact()
+	if len(p) > len(b.data)-b.end {
+		b.end = copy(b.data, b.data[b.start:b.end])
+		b.start = 0
+	}
 	b.end += copy(b.data[b.end:], p)
 	return true
 }
