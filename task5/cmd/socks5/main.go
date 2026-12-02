@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
-	"time"
-
 	"task5/internal/config"
 	"task5/internal/proxy"
 )
@@ -30,27 +28,6 @@ func run(args []string) error {
 		Listen: netip.AddrPortFrom(cfg.Listen, cfg.Port),
 		DNS:    cfg.DNS,
 	}
-	if cfg.Verbose {
-		lines := make(chan string, 256)
-		defer close(lines)
-
-		go func() {
-			for line := range lines {
-				_, _ = fmt.Fprintln(os.Stderr, line)
-			}
-		}()
-
-		opts.Logf = func(format string, args ...any) {
-			line := time.Now().Format("15:04:05.000") + " " +
-				fmt.Sprintf(format, args...)
-
-			select {
-			case lines <- line:
-			default:
-				// Очередь полна: пропускаем отладочную запись.
-			}
-		}
-	}
 
 	srv, err := proxy.New(opts)
 	if err != nil {
@@ -63,9 +40,6 @@ func run(args []string) error {
 	}
 	fmt.Printf("SOCKS5 proxy listening on %s\n", srv.Addr())
 	fmt.Printf("DNS resolver: %s (from %s)\n", cfg.DNS, source)
-	if !cfg.Verbose {
-		fmt.Println("Set SOCKS5_VERBOSE=1 to log connections.")
-	}
 
 	return srv.Serve()
 }

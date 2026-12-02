@@ -104,6 +104,7 @@ type session struct {
 	remoteShut bool // shutdown(remote, SHUT_WR) done
 
 	deadline time.Time // zero means "no timer"
+	timer    *sessionTimer
 
 	dnsPending bool
 	dnsID      uint16
@@ -118,8 +119,8 @@ type session struct {
 	bytesDown uint64
 	closed    bool
 
-	clientPollAfter time.Time
-	remotePollAfter time.Time
+	clientHUP bool // POLLHUP уже получен; это не означает EOF
+	remoteHUP bool
 }
 
 // ---------------------------------------------------------------------
@@ -130,71 +131,105 @@ type session struct {
 // means "do not poll this fd at all": with level-triggered poll, keeping
 // an fd whose POLLHUP is permanently set would wake us forever.
 func (s *session) clientEvents() int16 {
-	if s.srv.now.Before(s.clientPollAfter) {
+	if s.closed || s.client < 0 {
 		return 0
 	}
 
 	var ev int16
+
 	switch s.state {
-	case stGreeting, stRequest:
-		if s.c2r.Free() > 0 {
-			ev |= unix.POLLIN
-		}
-	case stResolving, stConnecting, stRelay:
+	case stGreeting, stRequest, stResolving, stConnecting, stRelay:
 		if !s.clientEOF && s.c2r.Free() > 0 {
 			ev |= unix.POLLIN
 		}
 	case stLinger:
 		ev |= unix.POLLIN
 	}
-	if s.state != stLinger && s.r2c.Len() > 0 {
-		ev |= unix.POLLOUT // only when there is something to send
+
+	// После POLLHUP не держим fd в poll только ради записи:
+	// обработчик HUP сам делает последнюю неблокирующую попытку.
+	if !s.clientHUP && !s.clientShut &&
+		s.state != stLinger && s.r2c.Len() > 0 {
+		ev |= unix.POLLOUT
 	}
+
 	return ev
 }
 
 func (s *session) remoteEvents() int16 {
-	if s.srv.now.Before(s.remotePollAfter) {
+	if s.closed || s.remote < 0 {
 		return 0
 	}
-	if s.remote < 0 {
-		return 0
-	}
+
 	switch s.state {
 	case stConnecting:
-		return unix.POLLOUT // connect completion is reported as writability
+		return unix.POLLOUT
 	case stRelay:
 		var ev int16
 		if !s.remoteEOF && s.r2c.Free() > 0 {
 			ev |= unix.POLLIN
 		}
-		if !s.remoteShut && s.c2r.Len() > 0 {
+		if !s.remoteHUP && !s.remoteShut && s.c2r.Len() > 0 {
 			ev |= unix.POLLOUT
 		}
 		return ev
+	default:
+		return 0
 	}
-	return 0
 }
 
-// ---------------------------------------------------------------------
-// client socket
-// ---------------------------------------------------------------------
-
 func (s *session) onClientEvent(revents int16) {
-	if revents&unix.POLLHUP != 0 {
-		defer s.backoffOnHUP(revents, &s.clientPollAfter)()
-	}
 	if revents&unix.POLLNVAL != 0 {
 		s.close("client fd invalid")
 		return
 	}
-	// POLLERR/POLLHUP: fall through to read/write, which return the
-	// concrete error (ECONNRESET, EPIPE) or remaining data + EOF.
-	if revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
+
+	hup := revents&unix.POLLHUP != 0
+	if hup {
+		s.clientHUP = true
+	}
+
+	// Для stLinger чтение выбрасывает данные, поэтому по длинам
+	// буферов нельзя определить, был ли прогресс.
+	if s.state == stLinger {
+		if revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
+			s.drainLinger()
+		}
+		return
+	}
+
+	readable := s.state != stClosing &&
+		!s.clientEOF && s.c2r.Free() > 0
+	stateBefore := s.state
+	bufferedBefore := s.c2r.Len()
+	bytesBefore := s.bytesUp
+
+	if readable && revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
 		s.readClient()
 	}
-	if !s.closed && revents&(unix.POLLOUT|unix.POLLERR) != 0 {
+	if s.closed {
+		return
+	}
+
+	if revents&(unix.POLLOUT|unix.POLLERR|unix.POLLHUP) != 0 {
 		s.flushToClient()
+	}
+	if s.closed || !hup {
+		return
+	}
+
+	if s.r2c.Len() > 0 {
+		s.close("client hangup with undeliverable output")
+		return
+	}
+
+	// Если читать было нельзя из-за полного буфера, ничего не
+	// закрываем: POLLOUT на remote может освободить место.
+	// Если читать было можно, но HUP не дал ни данных, ни EOF,
+	// повторное включение fd создало бы цикл без прогресса.
+	if readable && !s.clientEOF && s.state == stateBefore &&
+		s.c2r.Len() == bufferedBefore && s.bytesUp == bytesBefore {
+		s.close("client hangup without read progress")
 	}
 }
 
@@ -365,24 +400,31 @@ func (s *session) flushToClient() {
 	if s.closed || s.state == stLinger {
 		return
 	}
+
 	if s.r2c.Len() > 0 {
 		if _, err := s.r2c.WriteTo(s.client); err != nil && !isTemporary(err) {
 			s.close("client write: " + err.Error())
 			return
 		}
 	}
+
 	if s.r2c.Len() > 0 {
-		return // wait for POLLOUT
+		if s.clientHUP {
+			s.close("client hangup with undeliverable output")
+		}
+		return
 	}
 
 	switch s.state {
 	case stClosing:
 		s.beginLinger()
 	case stRelay:
-		// Remote finished sending and everything reached the client:
-		// propagate the FIN (TCP half-close).
 		if s.remoteEOF && !s.clientShut {
-			unix.Shutdown(s.client, unix.SHUT_WR)
+			if err := unix.Shutdown(s.client, unix.SHUT_WR); err != nil {
+				s.close("client shutdown(SHUT_WR): " + err.Error())
+				return
+			}
+
 			s.clientShut = true
 			s.checkDone()
 		}
@@ -394,27 +436,56 @@ func (s *session) flushToClient() {
 // ---------------------------------------------------------------------
 
 func (s *session) onRemoteEvent(revents int16) {
-	if revents&unix.POLLHUP != 0 {
-		defer s.backoffOnHUP(revents, &s.remotePollAfter)()
-	}
 	if revents&unix.POLLNVAL != 0 {
 		s.close("remote fd invalid")
 		return
 	}
+
 	if s.state == stConnecting {
-		if revents&(unix.POLLOUT|unix.POLLERR|unix.POLLHUP) != 0 {
-			s.finishConnect()
+		if revents&(unix.POLLOUT|unix.POLLERR|unix.POLLHUP) == 0 {
+			return
 		}
-		return
+
+		// Результат connect определяет SO_ERROR, а не сам POLLHUP.
+		s.finishConnect()
+		if s.closed || s.state != stRelay {
+			return
+		}
 	}
+
 	if s.state != stRelay {
 		return
 	}
-	if revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
+
+	hup := revents&unix.POLLHUP != 0
+	if hup {
+		s.remoteHUP = true
+	}
+
+	readable := !s.remoteEOF && s.r2c.Free() > 0
+	bytesBefore := s.bytesDown
+
+	if readable && revents&(unix.POLLIN|unix.POLLHUP|unix.POLLERR) != 0 {
 		s.readRemote()
 	}
-	if !s.closed && revents&(unix.POLLOUT|unix.POLLERR) != 0 {
+	if s.closed {
+		return
+	}
+
+	if revents&(unix.POLLOUT|unix.POLLERR|unix.POLLHUP) != 0 {
 		s.flushToRemote()
+	}
+	if s.closed || !hup {
+		return
+	}
+
+	if s.c2r.Len() > 0 {
+		s.close("remote hangup with undeliverable output")
+		return
+	}
+
+	if readable && !s.remoteEOF && s.bytesDown == bytesBefore {
+		s.close("remote hangup without read progress")
 	}
 }
 
@@ -451,14 +522,27 @@ func (s *session) flushToRemote() {
 	if s.closed || s.state != stRelay || s.remoteShut {
 		return
 	}
+
 	if s.c2r.Len() > 0 {
 		if _, err := s.c2r.WriteTo(s.remote); err != nil && !isTemporary(err) {
 			s.close("remote write: " + err.Error())
 			return
 		}
 	}
+
+	if s.c2r.Len() > 0 {
+		if s.remoteHUP {
+			s.close("remote hangup with undeliverable output")
+		}
+		return
+	}
+
 	if s.c2r.Len() == 0 && s.clientEOF {
-		unix.Shutdown(s.remote, unix.SHUT_WR)
+		if err := unix.Shutdown(s.remote, unix.SHUT_WR); err != nil {
+			s.close("remote shutdown(SHUT_WR): " + err.Error())
+			return
+		}
+
 		s.remoteShut = true
 		s.checkDone()
 	}
@@ -497,17 +581,21 @@ func (s *session) closeWithReply(reply []byte, reason string) {
 // client closes too. Closing a socket that still has unread input makes
 // Linux send RST, which may destroy the reply before the client reads it.
 func (s *session) beginLinger() {
-	unix.Shutdown(s.client, unix.SHUT_WR)
+	if err := unix.Shutdown(s.client, unix.SHUT_WR); err != nil {
+		s.close("client shutdown(SHUT_WR) before linger: " + err.Error())
+		return
+	}
+
 	s.state = stLinger
-	s.deadline = s.srv.now.Add(s.srv.opts.CloseTimeout)
+	s.setDeadline(s.srv.now.Add(s.srv.opts.CloseTimeout))
 }
 
 func (s *session) drainLinger() {
 	n, err := unix.Read(s.client, s.srv.scratch[:])
-	if err != nil && isTemporary(err) {
+	if err != nil && isTemporary(err) && !s.clientHUP {
 		return
 	}
-	if n <= 0 { // EOF or error
+	if n <= 0 {
 		s.close("closed after error reply")
 	}
 }

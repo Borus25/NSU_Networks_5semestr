@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"container/heap"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -43,7 +44,9 @@ type Server struct {
 
 	// Ближайший дедлайн сессий и пауз POLLHUP.
 	// Пересчитывается в buildPollSet перед каждым poll.
-	nextSessionWake time.Time
+	pollIndex map[pollKey]int
+	dirty     map[*session]struct{}
+	timers    sessionTimerHeap
 
 	now     time.Time  // cached per loop iteration
 	scratch [4096]byte // sink for bytes discarded in stLinger
@@ -88,15 +91,18 @@ func New(opts Options) (*Server, error) {
 	}
 
 	s := &Server{
-		opts:     opts,
-		listener: lfd,
-		addr:     localAddr(lfd),
-		dns:      dns,
-		sessions: make(map[uint64]*session),
-		now:      now,
+		opts:      opts,
+		listener:  lfd,
+		addr:      localAddr(lfd),
+		dns:       dns,
+		sessions:  make(map[uint64]*session),
+		now:       now,
+		pollIndex: make(map[pollKey]int),
+		dirty:     make(map[*session]struct{}),
 	}
 	dns.onResolved = func(sess *session, ip netip.Addr, err error) {
 		sess.onResolved(ip, err)
+		s.markDirty(sess)
 	}
 	return s, nil
 }
@@ -117,7 +123,7 @@ func (s *Server) Serve() error {
 	for {
 		s.now = time.Now()
 		s.fireTimers()
-		s.buildPollSet()
+		s.syncPollSet()
 
 		_, err := unix.Poll(s.polls, s.pollTimeout())
 		if err != nil {
@@ -134,53 +140,79 @@ func (s *Server) Serve() error {
 	}
 }
 
-// buildPollSet rebuilds pollfd[] from scratch on each iteration. Interest
-// is derived from state, so a socket asks for POLLOUT only while it has
-// pending output — that is what keeps the loop from busy-waiting.
-func (s *Server) buildPollSet() {
-	s.nextSessionWake = time.Time{}
-	s.polls = s.polls[:0]
-	s.owners = s.owners[:0]
-
-	if len(s.sessions) < s.opts.MaxSessions && !s.now.Before(s.acceptPausedUntil) {
-		s.add(s.listener, unix.POLLIN, owner{kind: ownListener})
-	}
-
-	dnsEv := int16(unix.POLLIN)
-	if s.dns.wantWrite() {
-		dnsEv |= unix.POLLOUT
-	}
-	s.add(s.dns.fd, dnsEv, owner{kind: ownDNS})
-
-	for _, sess := range s.sessions {
-		s.collectSessionWake(sess)
-		if ev := sess.clientEvents(); ev != 0 {
-			s.add(sess.client, ev, owner{kind: ownClient, s: sess})
-		}
-		if ev := sess.remoteEvents(); ev != 0 {
-			s.add(sess.remote, ev, owner{kind: ownRemote, s: sess})
-		}
-	}
+// Ключ описывает роль сокета, а не номер fd. Номер fd может
+// измениться или быть переиспользован после закрытия.
+type pollKey struct {
+	kind ownerKind
+	sess *session
 }
 
-func (srv *Server) collectSessionWake(s *session) {
-	if s.closed {
+func (s *Server) markDirty(sess *session) {
+	s.dirty[sess] = struct{}{}
+}
+
+func (s *Server) setPoll(kind ownerKind, sess *session, fd int, events int16) {
+	key := pollKey{kind: kind, sess: sess}
+	i, exists := s.pollIndex[key]
+
+	if fd < 0 || events == 0 {
+		if !exists {
+			return
+		}
+
+		last := len(s.polls) - 1
+		if i != last {
+			s.polls[i] = s.polls[last]
+			s.owners[i] = s.owners[last]
+
+			moved := s.owners[i]
+			s.pollIndex[pollKey{kind: moved.kind, sess: moved.s}] = i
+		}
+
+		s.owners[last] = owner{} // не удерживаем ссылку на удалённую сессию
+		s.polls = s.polls[:last]
+		s.owners = s.owners[:last]
+		delete(s.pollIndex, key)
 		return
 	}
 
-	srv.nextSessionWake = earlierDeadline(srv.nextSessionWake, s.deadline)
+	pfd := unix.PollFd{Fd: int32(fd), Events: events}
+	o := owner{kind: kind, s: sess, fd: fd}
 
-	// Истёкшие паузы не являются таймерами: сокеты уже можно
-	// снова включить в poll. Иначе получим постоянный timeout=0.
-	if s.clientPollAfter.After(srv.now) {
-		srv.nextSessionWake = earlierDeadline(
-			srv.nextSessionWake, s.clientPollAfter,
-		)
+	if exists {
+		s.polls[i] = pfd
+		s.owners[i] = o
+		return
 	}
-	if s.remotePollAfter.After(srv.now) {
-		srv.nextSessionWake = earlierDeadline(
-			srv.nextSessionWake, s.remotePollAfter,
-		)
+
+	s.pollIndex[key] = len(s.polls)
+	s.polls = append(s.polls, pfd)
+	s.owners = append(s.owners, o)
+}
+
+func (s *Server) syncPollSet() {
+	var listenerEvents int16
+	if len(s.sessions) < s.opts.MaxSessions &&
+		!s.now.Before(s.acceptPausedUntil) {
+		listenerEvents = unix.POLLIN
+	}
+	s.setPoll(ownListener, nil, s.listener, listenerEvents)
+
+	dnsEvents := int16(unix.POLLIN)
+	if s.dns.wantWrite() {
+		dnsEvents |= unix.POLLOUT
+	}
+	s.setPoll(ownDNS, nil, s.dns.fd, dnsEvents)
+
+	for sess := range s.dirty {
+		if sess.closed {
+			s.setPoll(ownClient, sess, -1, 0)
+			s.setPoll(ownRemote, sess, -1, 0)
+		} else {
+			s.setPoll(ownClient, sess, sess.client, sess.clientEvents())
+			s.setPoll(ownRemote, sess, sess.remote, sess.remoteEvents())
+		}
+		delete(s.dirty, sess)
 	}
 }
 
@@ -192,12 +224,6 @@ func earlierDeadline(a, b time.Time) time.Time {
 		return b
 	}
 	return a
-}
-
-func (s *Server) add(fd int, events int16, o owner) {
-	o.fd = fd
-	s.polls = append(s.polls, unix.PollFd{Fd: int32(fd), Events: events})
-	s.owners = append(s.owners, o)
 }
 
 func (s *Server) dispatch() error {
@@ -224,17 +250,17 @@ func (s *Server) dispatch() error {
 			}
 
 		case ownClient, ownRemote:
-			// The session may have been closed by an earlier handler in this
-			// same iteration, and its fd number may already be reused by a
-			// freshly accepted socket. Check that the owner is still valid.
 			sess := o.s
 			if sess.closed {
 				continue
 			}
+
 			if o.kind == ownClient && sess.client == o.fd {
 				sess.onClientEvent(rev)
+				s.markDirty(sess)
 			} else if o.kind == ownRemote && sess.remote == o.fd {
 				sess.onRemoteEvent(rev)
+				s.markDirty(sess)
 			}
 		}
 	}
@@ -264,49 +290,65 @@ func (s *Server) acceptClients() {
 
 		s.nextID++
 		sess := &session{
-			id:       s.nextID,
-			srv:      s,
-			state:    stGreeting,
-			client:   fd,
-			remote:   -1,
-			c2r:      newBuffer(s.opts.BufferSize),
-			r2c:      newBuffer(s.opts.BufferSize),
-			peer:     fromSockaddr(sa),
-			started:  s.now,
-			deadline: s.now.Add(s.opts.HandshakeTimeout),
+			id:      s.nextID,
+			srv:     s,
+			state:   stGreeting,
+			client:  fd,
+			remote:  -1,
+			c2r:     newBuffer(s.opts.BufferSize),
+			r2c:     newBuffer(s.opts.BufferSize),
+			peer:    fromSockaddr(sa),
+			started: s.now,
 		}
 		s.sessions[sess.id] = sess
+		sess.setDeadline(s.now.Add(s.opts.HandshakeTimeout))
+		s.markDirty(sess)
 		s.emit(sess, EventAccepted, 0, "")
 	}
 }
 
-// fireTimers handles every deadline that has passed.
 func (s *Server) fireTimers() {
 	s.dns.expire(s.now)
-	for _, sess := range s.sessions {
-		if !sess.deadline.IsZero() && !s.now.Before(sess.deadline) {
+
+	for len(s.timers) > 0 {
+		sess := s.timers[0].sess
+		if s.now.Before(sess.deadline) {
+			break
+		}
+
+		heap.Pop(&s.timers)
+		sess.timer = nil
+		sess.deadline = time.Time{}
+
+		if !sess.closed {
 			sess.onTimeout()
+			s.markDirty(sess)
 		}
 	}
 }
 
-// pollTimeout returns milliseconds until the nearest deadline, or -1.
-// buildPollSet must run first to populate nextSessionWake.
 func (s *Server) pollTimeout() int {
-	next := s.nextSessionWake
-	if t, ok := s.dns.nextDeadline(); ok {
-		next = earlierDeadline(next, t)
+	var next time.Time
+
+	if len(s.timers) > 0 {
+		next = s.timers[0].sess.deadline
+	}
+	if deadline, ok := s.dns.nextDeadline(); ok {
+		next = earlierDeadline(next, deadline)
 	}
 	if s.acceptPausedUntil.After(s.now) {
 		next = earlierDeadline(next, s.acceptPausedUntil)
 	}
+
 	if next.IsZero() {
 		return -1
 	}
+
 	d := next.Sub(s.now)
 	if d <= 0 {
 		return 0
 	}
+
 	ms := 1 + (d-1)/time.Millisecond
 	const maxPollMS = 1<<31 - 1
 	if ms > maxPollMS {

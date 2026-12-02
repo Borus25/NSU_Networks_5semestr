@@ -53,8 +53,9 @@ type dnsQuery struct {
 const maxPendingQueries = 8192
 
 var (
-	errDNSTimeout  = errors.New("DNS: no reply after all attempts")
-	errDNSNoRecord = errors.New("DNS: no A record")
+	errDNSTimeout     = errors.New("DNS: no reply after all attempts")
+	errDNSNoRecord    = errors.New("DNS: no A record")
+	errDNSSendTimeout = errors.New("DNS: timed out waiting to send query")
 )
 
 func newResolver(server netip.AddrPort, timeout time.Duration, attempts int, now time.Time) (*resolver, error) {
@@ -110,14 +111,48 @@ func (r *resolver) resolve(s *session, domain string, now time.Time) (uint16, er
 
 	q := &dnsQuery{id: id, name: name, packet: packet, sess: s}
 	r.pending[id] = q
-	r.send(q, now)
+
+	if err := r.send(q, now); err != nil {
+		delete(r.pending, id)
+		return 0, err
+	}
+
 	return id, nil
 }
 
 // cancel forgets a query, e.g. when its client disconnected.
 // A late reply with this ID will then be ignored.
 func (r *resolver) cancel(id uint16) {
+	q := r.pending[id]
+	if q == nil {
+		return
+	}
+
 	delete(r.pending, id)
+	r.removeQueued(q)
+	q.sess = nil
+}
+
+func (r *resolver) removeQueued(q *dnsQuery) {
+	if !q.queued {
+		return
+	}
+	q.queued = false
+
+	for i, queued := range r.sendQueue {
+		if queued != q {
+			continue
+		}
+
+		// Сохраняем порядок остальных датаграмм.
+		copy(r.sendQueue[i:], r.sendQueue[i+1:])
+
+		// Обнуляем хвост, чтобы массив среза не удерживал указатель.
+		last := len(r.sendQueue) - 1
+		r.sendQueue[last] = nil
+		r.sendQueue = r.sendQueue[:last]
+		return
+	}
 }
 
 func (r *resolver) allocID() uint16 {
@@ -131,18 +166,30 @@ func (r *resolver) allocID() uint16 {
 
 // send makes one attempt. The deadline starts now even if the datagram
 // is queued: a resolver we cannot even write to counts as not answering.
-func (r *resolver) send(q *dnsQuery, now time.Time) {
+func (r *resolver) send(q *dnsQuery, now time.Time) error {
+	if q.queued {
+		return nil
+	}
+
+	err := r.write(q)
+	switch {
+	case err == nil:
+		r.markSent(q, time.Now())
+	case isTemporary(err):
+		q.queued = true
+		q.deadline = now.Add(r.timeout)
+		r.sendQueue = append(r.sendQueue, q)
+	default:
+		return fmt.Errorf("DNS: send query: %w", err)
+	}
+
+	return nil
+}
+
+func (r *resolver) markSent(q *dnsQuery, now time.Time) {
+	q.queued = false
 	q.attempt++
 	q.deadline = now.Add(r.timeout)
-	if q.queued {
-		return
-	}
-	if err := r.write(q); isTemporary(err) {
-		q.queued = true
-		r.sendQueue = append(r.sendQueue, q)
-	}
-	// Other write errors (e.g. ECONNREFUSED from a previous ICMP error)
-	// are treated as packet loss: the timeout will trigger a retry.
 }
 
 func (r *resolver) write(q *dnsQuery) error {
@@ -151,23 +198,53 @@ func (r *resolver) write(q *dnsQuery) error {
 }
 
 // wantWrite tells the loop whether to poll the UDP socket for POLLOUT.
-func (r *resolver) wantWrite() bool { return len(r.sendQueue) > 0 }
+func (r *resolver) wantWrite() bool {
+	for len(r.sendQueue) > 0 {
+		q := r.sendQueue[0]
+		if r.pending[q.id] == q && q.queued {
+			return true
+		}
+		r.popSendQueue()
+	}
+	return false
+}
 
 // flush is called on POLLOUT and sends queued datagrams.
 func (r *resolver) flush() {
 	for len(r.sendQueue) > 0 {
 		q := r.sendQueue[0]
 
-		if r.pending[q.id] == q && q.queued {
-			if err := r.write(q); isTemporary(err) {
-				return
-			}
-			q.queued = false
+		// Проверка по указателю важна: DNS ID мог быть переиспользован.
+		if r.pending[q.id] != q || !q.queued {
+			r.popSendQueue()
+			continue
 		}
 
-		r.sendQueue[0] = nil
-		r.sendQueue = r.sendQueue[1:]
+		if !time.Now().Before(q.deadline) {
+			r.popSendQueue()
+			r.finish(q, netip.Addr{}, errDNSSendTimeout)
+			continue
+		}
+
+		err := r.write(q)
+		if err != nil && isTemporary(err) {
+			return // Оставляем голову очереди и её дедлайн без изменений.
+		}
+
+		r.popSendQueue()
+
+		if err != nil {
+			r.finish(q, netip.Addr{}, fmt.Errorf("DNS: send query: %w", err))
+			continue
+		}
+
+		r.markSent(q, time.Now())
 	}
+}
+
+func (r *resolver) popSendQueue() {
+	r.sendQueue[0] = nil
+	r.sendQueue = r.sendQueue[1:]
 }
 
 // handleRead is called on POLLIN and drains available datagrams.
@@ -303,8 +380,16 @@ func (r *resolver) extractA(p *dnsmessage.Parser, h dnsmessage.Header, requested
 }
 
 func (r *resolver) finish(q *dnsQuery, ip netip.Addr, err error) {
+	if r.pending[q.id] != q {
+		return
+	}
+
 	delete(r.pending, q.id)
-	r.onResolved(q.sess, ip, err)
+	r.removeQueued(q)
+
+	sess := q.sess
+	q.sess = nil
+	r.onResolved(sess, ip, err)
 }
 
 // nextDeadline returns the earliest retry deadline, if any.
@@ -320,20 +405,35 @@ func (r *resolver) nextDeadline() (time.Time, bool) {
 
 // expire retries timed-out queries or fails them after the last attempt.
 func (r *resolver) expire(now time.Time) {
-	var failed []*dnsQuery
+	type failure struct {
+		q   *dnsQuery
+		err error
+	}
+
+	var failed []failure
+
 	for _, q := range r.pending {
 		if now.Before(q.deadline) {
 			continue
 		}
-		if q.attempt < r.attempts {
-			r.send(q, now)
-		} else {
-			failed = append(failed, q)
+
+		switch {
+		case q.queued:
+			failed = append(failed, failure{q, errDNSSendTimeout})
+
+		case q.attempt >= r.attempts:
+			failed = append(failed, failure{q, errDNSTimeout})
+
+		default:
+			if err := r.send(q, now); err != nil {
+				failed = append(failed, failure{q, err})
+			}
 		}
 	}
-	// Callbacks may close sessions and mutate the map, so call them
-	// after the iteration.
-	for _, q := range failed {
-		r.finish(q, netip.Addr{}, errDNSTimeout)
+
+	for _, f := range failed {
+		if r.pending[f.q.id] == f.q {
+			r.finish(f.q, netip.Addr{}, f.err)
+		}
 	}
 }
