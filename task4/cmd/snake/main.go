@@ -5,10 +5,10 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
-	"net"
-	"net/netip"
-	"time"
+	"image"
+	"image/color"
+	"strconv"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/app"
@@ -19,744 +19,256 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"task4/internal/discovery"
-	"task4/internal/localgame"
+	"task4/internal/game"
 	pb "task4/internal/protocol"
-	"task4/internal/transport"
-	"task4/internal/wire"
 )
-
-const (
-	courseHost = "snakes.ippolitov.me"
-	coursePort = 9193
-)
-
-type catalogGameKey struct {
-	endpoint netip.AddrPort
-	name     string
-}
-
-type catalogGameSize struct {
-	width, height int
-}
-
-func keyOf(e discovery.Entry) catalogGameKey {
-	return catalogGameKey{endpoint: e.Endpoint, name: e.Name}
-}
 
 func main() {
 	a := app.New()
-	w := a.NewWindow("Змейка по сети")
-	w.Resize(fyne.NewSize(900, 440))
-
+	w := a.NewWindow("Змейка — протокол v2")
+	w.Resize(fyne.NewSize(1000, 720))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	w.SetOnClosed(cancel)
-
-	hosted := &hostedGames{}
-	viewerJoins := make(chan viewerJoinRequest, 1)
-
-	courseStatus := widget.NewLabel("Сервер курса: разрешаем адрес…")
-	catalogStatus := widget.NewLabel("Поиск игр…")
-	columns := []string{"Игра", "Источник", "Адрес ведущего", "Участники", "Змейки"}
-
-	// Состояние интерфейса меняется только в UI-потоке.
-	var rows []discovery.Entry
-	var catalog fyne.CanvasObject
-	var selected catalogGameKey
-	selectedRow := -1
-	watchBusy := false
-	searchStopped := false
-
-	table := widget.NewTable(
-		func() (int, int) {
-			return len(rows) + 1, len(columns)
-		},
-		func() fyne.CanvasObject {
-			label := widget.NewLabel("")
-			label.Truncation = fyne.TextTruncateEllipsis
-			return label
-		},
-		func(id widget.TableCellID, obj fyne.CanvasObject) {
-			label := obj.(*widget.Label)
-			switch {
-			case id.Row == 0:
-				label.SetText(columns[id.Col])
-			case id.Row > 0 && id.Row <= len(rows):
-				label.SetText(entryColumn(rows[id.Row-1], id.Col))
-			default:
-				label.SetText("")
-			}
-		},
-	)
-	for col, width := range []float32{210, 145, 180, 110, 90} {
-		table.SetColumnWidth(col, width)
-	}
-
-	createButton := widget.NewButton("Создать игру", nil)
-	watchButton := widget.NewButton("Наблюдать", nil)
-
-	updateButtons := func() {
-		if watchBusy {
-			createButton.Disable()
-		} else {
-			createButton.Enable()
-		}
-		if searchStopped || watchBusy || selectedRow < 0 {
-			watchButton.Disable()
-		} else {
-			watchButton.Enable()
-		}
-	}
-
-	table.OnSelected = func(id widget.TableCellID) {
-		i := id.Row - 1
-		selectedRow = -1
-		if i >= 0 && i < len(rows) {
-			selectedRow = i
-			selected = keyOf(rows[i])
-		}
-		updateButtons()
-	}
-	table.OnUnselected = func(widget.TableCellID) {
-		selectedRow = -1
-		updateButtons()
-	}
-
-	watchButton.OnTapped = func() {
-		if watchBusy || searchStopped ||
-			selectedRow < 0 || selectedRow >= len(rows) {
-			return
-		}
-		target := rows[selectedRow]
-		if keyOf(target) != selected {
-			return
-		}
-		if target.Source == discovery.Course {
-			dialog.ShowInformation(
-				"Наблюдение",
-				"Этот экран пока поддерживает просмотр только LAN-игр.",
-				w,
-			)
-			return
-		}
-		if !target.CanView {
-			dialog.ShowInformation("Наблюдение", "Нет места для наблюдателя.", w)
-			return
-		}
-
-		done := make(chan struct{})
-		watchBusy = true
-		updateButtons()
-
-		stopWatching := func() {
-			select {
-			case <-done:
-				return
-			default:
-				close(done)
-			}
-			watchBusy = false
-			w.SetContent(catalog)
-			updateButtons()
-		}
-
-		var board *canvas.Image
-		var score *widget.Label
-
-		req := viewerJoinRequest{
-			endpoint: target.Endpoint,
-			game:     target.Name,
-			player:   "Зритель",
-			done:     done,
-			finish: func(err error) {
-				if err == nil || ctx.Err() != nil {
-					return
-				}
-				fyne.Do(func() {
-					if ctx.Err() != nil {
-						return
-					}
-					select {
-					case <-done:
-						return
-					default:
-					}
-					stopWatching()
-					dialog.ShowError(err, w)
-				})
-			},
-			draw: func(s localgame.Snapshot) {
-				if ctx.Err() != nil {
-					return
-				}
-				fyne.Do(func() {
-					if ctx.Err() != nil {
-						return
-					}
-					select {
-					case <-done:
-						return
-					default:
-					}
-
-					img := matchFrame(s)
-					if board == nil {
-						board = canvas.NewImageFromImage(img)
-						board.FillMode = canvas.ImageFillContain
-						board.ScaleMode = canvas.ImageScalePixels
-						board.SetMinSize(fyne.NewSize(300, 240))
-						score = widget.NewLabel("")
-
-						back := widget.NewButton("Вернуться в каталог", stopWatching)
-						w.Canvas().SetOnTypedKey(nil)
-						w.SetContent(container.NewBorder(
-							container.NewVBox(
-								widget.NewLabel("Наблюдение: "+target.Name),
-								score,
-							),
-							back, nil, nil, board,
-						))
-					} else {
-						board.Image = img
-						board.Refresh()
-					}
-
-					score.SetText(fmt.Sprintf("Счёт: %d", s.Score))
-				})
-			},
-		}
-
+	input := make(chan command, 64)
+	output := make(chan screen, 1)
+	send := func(c command) bool {
 		select {
-		case viewerJoins <- req:
+		case input <- c:
+			return true
 		default:
-			stopWatching()
-			dialog.ShowInformation("Наблюдение", "Запрос уже в очереди.", w)
+			dialog.ShowInformation("Подождите", "Очередь команд занята", w)
+			return false
 		}
 	}
-
-	catalog = container.NewBorder(
-		container.NewVBox(
-			widget.NewLabelWithStyle(
-				"Доступные игры",
-				fyne.TextAlignLeading,
-				fyne.TextStyle{Bold: true},
-			),
-			courseStatus,
-			createButton,
-			watchButton,
-		),
-		catalogStatus, nil, nil, table,
-	)
-	createButton.OnTapped = func() {
-		showCreateGame(w, catalog, cancel, hosted)
+	go run(ctx, input, output)
+	player := widget.NewEntry()
+	player.SetText("Игрок")
+	info := widget.NewLabel("Поиск LAN и сервера курса…")
+	rows := []discovery.Entry{}
+	selected := -1
+	var selectedKey discovery.Key
+	list := widget.NewList(func() int { return len(rows) }, func() fyne.CanvasObject { return widget.NewLabel("") }, func(id widget.ListItemID, obj fyne.CanvasObject) {
+		e := rows[id]
+		source := "LAN"
+		if e.Source == discovery.Course {
+			source = "COURSE"
+		}
+		obj.(*widget.Label).SetText(fmt.Sprintf("%s | %s | %s | участники %d/6 | змейки %d/4", e.Name, source, e.Endpoint, e.Players, e.Snakes))
+	})
+	list.OnSelected = func(id widget.ListItemID) {
+		if id < 0 || id >= len(rows) {
+			return
+		}
+		selected = id
+		selectedKey = rows[id].Key
 	}
-	updateButtons()
-	w.SetContent(catalog)
-
-	exited := make(chan struct{})
-	go func() {
-		defer close(exited)
-		err := runDiscovery(ctx, hosted, viewerJoins, func(s discovery.BrowserSnapshot) {
-			if ctx.Err() != nil {
+	list.OnUnselected = func(widget.ListItemID) { selected = -1 }
+	join := func(status pb.PlayerStatus) {
+		if selected < 0 || selected >= len(rows) {
+			dialog.ShowInformation("Игра", "Выбери игру в каталоге", w)
+			return
+		}
+		e := rows[selected]
+		if e.Key != selectedKey {
+			return
+		}
+		if !validName(player.Text, 24) {
+			dialog.ShowError(fmt.Errorf("имя: 1–24 байта UTF-8"), w)
+			return
+		}
+		if (status == pb.PlayerStatus_PLAYING && !e.CanPlay) || (status == pb.PlayerStatus_VIEWING && !e.CanView) {
+			dialog.ShowInformation("Игра", "Объявление не разрешает такой вход. Дождись обновления каталога.", w)
+			return
+		}
+		cfg := &pb.GameConfig{Width: proto.Int32(e.Width), Height: proto.Int32(e.Height), FoodStatic: proto.Int32(e.FoodStatic), StateDelayMs: proto.Int32(e.StateDelayMS)}
+		send(command{kind: "join", ep: e.Endpoint, name: e.Name, player: player.Text, cfg: cfg, status: status})
+	}
+	create := widget.NewButton("Создать LAN-игру", func() {
+		name := widget.NewEntry()
+		name.SetText("Моя игра")
+		width := widget.NewEntry()
+		width.SetText("40")
+		height := widget.NewEntry()
+		height.SetText("30")
+		food := widget.NewEntry()
+		food.SetText("1")
+		delay := widget.NewEntry()
+		delay.SetText("250")
+		fields := []*widget.FormItem{widget.NewFormItem("Имя игры", name), widget.NewFormItem("Ширина", width), widget.NewFormItem("Высота", height), widget.NewFormItem("Запас еды", food), widget.NewFormItem("Ход, мс", delay)}
+		dialog.ShowForm("Создать игру", "Создать", "Отмена", fields, func(ok bool) {
+			if !ok {
 				return
 			}
-			fyne.Do(func() {
-				if ctx.Err() != nil {
+			values := make([]int64, 4)
+			for i, e := range []*widget.Entry{width, height, food, delay} {
+				v, err := strconv.ParseInt(strings.TrimSpace(e.Text), 10, 32)
+				if err != nil {
+					dialog.ShowError(err, w)
 					return
 				}
-				if selectedRow >= 0 &&
-					(selectedRow >= len(s.Games) ||
-						keyOf(s.Games[selectedRow]) != selected) {
-					selectedRow = -1
-					table.UnselectAll()
+				values[i] = v
+			}
+			cfg := &pb.GameConfig{Width: proto.Int32(int32(values[0])), Height: proto.Int32(int32(values[1])), FoodStatic: proto.Int32(int32(values[2])), StateDelayMs: proto.Int32(int32(values[3]))}
+			if !configOK(cfg) || !validName(name.Text, 32) || !validName(player.Text, 24) {
+				dialog.ShowError(fmt.Errorf("проверь имена, размеры 10..100, еду 0..10 и ход 100..3000 мс"), w)
+				return
+			}
+			send(command{kind: "create", name: name.Text, player: player.Text, cfg: cfg})
+		}, w)
+	})
+	server := widget.NewButton("Создать игру на сервере курса", func() {
+		name := widget.NewEntry()
+		name.SetText("my server game")
+		dialog.ShowForm("Имя новой серверной игры", "Создать / войти", "Отмена", []*widget.FormItem{widget.NewFormItem("Имя игры", name)}, func(ok bool) {
+			if !ok {
+				return
+			}
+			if !validName(name.Text, 32) || !validName(player.Text, 24) {
+				dialog.ShowError(fmt.Errorf("некорректное имя"), w)
+				return
+			}
+			send(command{kind: "server", name: name.Text, player: player.Text, status: pb.PlayerStatus_PLAYING})
+		}, w)
+	})
+	play := widget.NewButton("Играть", func() { join(pb.PlayerStatus_PLAYING) })
+	view := widget.NewButton("Наблюдать", func() { join(pb.PlayerStatus_VIEWING) })
+	catalog := container.NewBorder(container.NewVBox(widget.NewLabel("Единый каталог игр"), widget.NewForm(widget.NewFormItem("Имя игрока", player)), container.NewHBox(create, server, play, view, widget.NewButton("Отменить подключение", func() { send(command{kind: "leave"}) }))), nil, nil, nil, list)
+	board := canvas.NewImageFromImage(image.NewRGBA(image.Rect(0, 0, 40, 30)))
+	board.FillMode = canvas.ImageFillContain
+	board.ScaleMode = canvas.ImageScalePixels
+	board.SetMinSize(fyne.NewSize(480, 360))
+	title := widget.NewLabel("")
+	roster := widget.NewLabel("")
+	foodInfo := widget.NewLabel("")
+	playAgain := widget.NewButton("Играть / вернуться", func() { send(command{kind: "status", status: pb.PlayerStatus_PLAYING}) })
+	watch := widget.NewButton("Смотреть / прекратить играть", func() { send(command{kind: "status", status: pb.PlayerStatus_VIEWING}) })
+	leave := widget.NewButton("Выйти из игры", func() { send(command{kind: "leave"}) })
+	invite := widget.NewButton("Пригласить серверного робота", func() { send(command{kind: "invite"}) })
+	matchScreen := container.NewBorder(container.NewVBox(title, foodInfo), container.NewVBox(widget.NewLabel("Стрелки / WASD"), container.NewHBox(playAgain, watch, leave, invite)), container.NewVScroll(roster), nil, board)
+	content := container.NewStack(catalog)
+	w.SetContent(container.NewBorder(nil, info, nil, nil, content))
+	w.Canvas().SetOnTypedKey(func(e *fyne.KeyEvent) {
+		var d game.Direction
+		switch e.Name {
+		case fyne.KeyUp, fyne.KeyW:
+			d = game.Up
+		case fyne.KeyDown, fyne.KeyS:
+			d = game.Down
+		case fyne.KeyLeft, fyne.KeyA:
+			d = game.Left
+		case fyne.KeyRight, fyne.KeyD:
+			d = game.Right
+		default:
+			return
+		}
+		send(command{kind: "steer", dir: d})
+	})
+	quitting := false
+	w.SetCloseIntercept(func() {
+		if !quitting {
+			quitting = send(command{kind: "quit"})
+		}
+	})
+	go func() {
+		for next := range output {
+			state := next
+			fyne.DoAndWait(func() {
+				info.SetText(state.Info)
+				if state.Error != "" {
+					dialog.ShowError(fmt.Errorf("%s", state.Error), w)
 				}
-
-				rows = s.Games
-				table.Refresh()
-				updateButtons()
-				courseStatus.SetText(courseStatusText(s))
-				if len(rows) == 0 {
-					catalogStatus.SetText("Пока нет доступных игр")
+				rows = state.Rows
+				selected = -1
+				for i, e := range rows {
+					if e.Key == selectedKey {
+						selected = i
+					}
+				}
+				list.Refresh()
+				if state.State == nil || state.State.Order < 0 {
+					content.Objects = []fyne.CanvasObject{catalog}
+					content.Refresh()
+					if state.Busy {
+						create.Disable()
+						server.Disable()
+						play.Disable()
+						view.Disable()
+					} else {
+						create.Enable()
+						server.Enable()
+						play.Enable()
+						view.Enable()
+					}
 				} else {
-					catalogStatus.SetText(fmt.Sprintf("Записей в каталоге: %d", len(rows)))
+					s := state.State
+					content.Objects = []fyne.CanvasObject{matchScreen}
+					content.Refresh()
+					title.SetText(state.Name)
+					foodInfo.SetText(fmt.Sprintf("Еда: фактически %d, цель %d | состояние %d", len(s.Game.Food), s.Game.FoodTarget, s.Order))
+					var lines []string
+					for _, p := range s.Game.Players {
+						peer := s.Peers[p.ID]
+						status := "VIEWING"
+						if p.Status == game.Playing {
+							status = "PLAYING"
+						}
+						mark := ""
+						if p.ID == state.Me {
+							mark = " (вы)"
+							if p.Status == game.Playing {
+								playAgain.Disable()
+								watch.Enable()
+							} else {
+								playAgain.Enable()
+								watch.Disable()
+							}
+						}
+						lines = append(lines, fmt.Sprintf("%s%s\nID %d | %s\n%s | очки %d\n", p.Name, mark, p.ID, peer.Role.String(), status, p.Score))
+					}
+					roster.SetText(strings.Join(lines, "\n"))
+					if peer, ok := s.Peers[state.Me]; ok && peer.Role == pb.NodeRole_MASTER {
+						invite.Enable()
+					} else {
+						invite.Disable()
+					}
+					board.Image = render(s.Game, state.Me)
+					board.Refresh()
 				}
-			})
-		})
-
-		if err != nil && ctx.Err() == nil {
-			fyne.Do(func() {
-				if ctx.Err() != nil {
-					return
+				if state.Exit {
+					w.SetCloseIntercept(nil)
+					a.Quit()
 				}
-				searchStopped = true
-				updateButtons()
-				courseStatus.SetText("Поиск остановлен")
-				catalogStatus.SetText(err.Error())
 			})
 		}
 	}()
-
 	w.ShowAndRun()
 	cancel()
-	<-exited
 }
-
-func runDiscovery(
-	ctx context.Context,
-	hosted *hostedGames,
-	viewerJoins <-chan viewerJoinRequest,
-	publish func(discovery.BrowserSnapshot),
-) error {
-	u, warnings, err := transport.Open()
-	if err != nil {
-		return err
-	}
-	defer u.Close()
-
-	for _, warning := range warnings {
-		log.Printf("LAN warning: %v", warning)
-	}
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	resolved := make(chan netip.AddrPort, 1)
-	go resolveCourse(ctx, resolved)
-
-	var browser discovery.Browser
-	var hostJoins hostViewerJoins
-	var hostStates hostStateStream
-	var pendingJoin *pendingViewerJoin
-	var pendingLeave *pendingViewerLeave
-	var pendingSize catalogGameSize
-	var viewing *viewerSession
-	var nextPublish, nextAnnounce time.Time
-	sizes := make(map[catalogGameKey]catalogGameSize)
-
-	var seq int64
-	nextSeq := func() int64 {
-		n := seq
-		seq++
-		return n
-	}
-
-	// Кнопка закрывает экран сразу. Сетевой цикл сохраняет данные
-	// сессии в pendingLeave, прежде чем отбросить viewing.
-	takeViewerExit := func(now time.Time) {
-		v := viewing
-		if v == nil {
-			return
-		}
-		select {
-		case <-v.req.done:
-			viewing = nil
-			p, err := beginViewerLeave(now, nextSeq(), v)
-			if err != nil {
-				log.Printf("encode viewer Leave: %v", err)
-				return
-			}
-			pendingLeave = p
-		default:
+func render(s game.Snapshot, me game.PlayerID) image.Image {
+	img := image.NewRGBA(image.Rect(0, 0, s.Width, s.Height))
+	for y := 0; y < s.Height; y++ {
+		for x := 0; x < s.Width; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 28, G: 32, B: 38, A: 255})
 		}
 	}
-
-	tick := time.NewTicker(100 * time.Millisecond)
-	defer tick.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-
-		case ep := <-resolved:
-			if err := browser.SetCourse(ep); err != nil {
-				log.Printf("course endpoint: %v", err)
+	for _, p := range s.Food {
+		img.SetRGBA(p.X, p.Y, color.RGBA{R: 240, G: 87, B: 72, A: 255})
+	}
+	palette := []color.RGBA{{R: 70, G: 140, B: 230, A: 255}, {R: 218, G: 151, B: 48, A: 255}, {R: 171, G: 101, B: 220, A: 255}}
+	for _, snake := range s.Snakes {
+		c := palette[int(snake.PlayerID)%len(palette)]
+		if snake.PlayerID == me {
+			c = color.RGBA{R: 45, G: 166, B: 95, A: 255}
+		}
+		for i, p := range snake.Body {
+			pixel := c
+			if i == 0 {
+				pixel.R = uint8((int(c.R) + 255) / 2)
+				pixel.G = uint8((int(c.G) + 255) / 2)
+				pixel.B = uint8((int(c.B) + 255) / 2)
 			}
-
-		case req, ok := <-viewerJoins:
-			if !ok {
-				viewerJoins = nil
-				continue
-			}
-
-			takeViewerExit(time.Now())
-			if pendingLeave != nil {
-				req.finish(fmt.Errorf(
-					"предыдущий выход ещё не подтверждён; повтори попытку",
-				))
-				continue
-			}
-			if pendingJoin != nil || viewing != nil {
-				req.finish(fmt.Errorf("другой просмотр уже запущен или ожидает ответа"))
-				continue
-			}
-
-			key := catalogGameKey{endpoint: req.endpoint, name: req.game}
-			size, exists := sizes[key]
-			if !exists {
-				req.finish(fmt.Errorf("нет размеров поля из LAN-анонса игры %q", req.game))
-				continue
-			}
-
-			p, err := beginViewerJoin(time.Now(), nextSeq(), req)
-			if err != nil {
-				req.finish(err)
-				continue
-			}
-			pendingJoin, pendingSize = p, size
-
-		case packet, ok := <-u.Incoming():
-			if !ok {
-				if pendingJoin != nil {
-					pendingJoin.req.finish(fmt.Errorf("UDP-поиск остановлен"))
-				} else if viewing != nil {
-					viewing.req.finish(fmt.Errorf("UDP-поиск остановлен"))
-				}
-				return fmt.Errorf("UDP input closed")
-			}
-
-			msg, err := wire.DecodeDatagram(packet.Data)
-			if err != nil {
-				continue
-			}
-
-			now := time.Now()
-			takeViewerExit(now)
-
-			if !packet.Multicast && msg.GetLeave() != nil {
-				ack, removed := hostJoins.leave(hosted, packet.From, msg)
-				if ack != nil {
-					data, err := wire.EncodeDatagram(ack)
-					if err == nil {
-						err = u.Send(data, packet.From)
-					}
-					if err != nil {
-						log.Printf("viewer Leave ACK to %s: %v", packet.From, err)
-					}
-				}
-				if removed {
-					log.Printf("viewer left: endpoint=%s player_id=%d",
-						packet.From, msg.GetSenderId())
-					hostStates.publish(hosted, &hostJoins, nextSeq, u.Send, true)
-					hostStates.forget(packet.From)
-				}
-				continue
-			}
-
-			if p := pendingLeave; p != nil && !packet.Multicast &&
-				p.matchesACK(packet.From, msg) {
-				log.Printf("viewer Leave confirmed: endpoint=%s player_id=%d",
-					packet.From, p.session.playerID)
-				pendingLeave = nil
-				continue
-			}
-
-			if !packet.Multicast &&
-				hostStates.acceptACK(now, hosted, &hostJoins, packet.From, msg) {
-				continue
-			}
-
-			if !packet.Multicast && msg.GetJoin() != nil {
-				reply := hostJoins.reply(hosted, packet.From, msg)
-				if reply == nil {
-					continue
-				}
-				data, err := wire.EncodeDatagram(reply)
-				if err == nil {
-					err = u.Send(data, packet.From)
-				}
-				if err != nil {
-					log.Printf("viewer Join ACK to %s: %v", packet.From, err)
-					continue
-				}
-
-				log.Printf("viewer Join ACK: game=%q endpoint=%s seq=%d player_id=%d",
-					reply.GetGameName(), packet.From,
-					reply.GetMsgSeq(), reply.GetReceiverId())
-				hostStates.publish(hosted, &hostJoins, nextSeq, u.Send, true)
-				continue
-			}
-
-			if p := pendingJoin; p != nil && !packet.Multicast {
-				playerID, matched := wire.MatchViewerJoinACK(
-					msg, packet.From, p.req.endpoint, p.req.game, p.seq,
-				)
-				if matched && msg.GetSenderId() > 0 {
-					viewing = &viewerSession{
-						req:           p.req,
-						masterID:      msg.GetSenderId(),
-						playerID:      playerID,
-						width:         pendingSize.width,
-						height:        pendingSize.height,
-						lastOrder:     -1,
-						firstDeadline: now.Add(4 * time.Second),
-					}
-					pendingJoin = nil
-					continue
-				}
-			}
-
-			if v := viewing; v != nil && !packet.Multicast &&
-				packet.From == v.req.endpoint &&
-				msg.GetProtocolVersion() == 2 &&
-				msg.GetGameName() == v.req.game &&
-				msg.GetSenderId() == v.masterID &&
-				msg.GetState() != nil {
-
-				select {
-				case <-v.req.done:
-					takeViewerExit(now)
-					continue
-				default:
-				}
-
-				frame, order, err := wire.DecodeViewerFrame(
-					msg, v.playerID, v.width, v.height,
-				)
-				if err != nil {
-					log.Printf("viewer StateMsg: %v", err)
-					continue
-				}
-
-				// Повторный кадр подтверждаем, но не рисуем и не
-				// продлеваем им таймаут получения новых кадров.
-				ack := &pb.GameMessage{
-					MsgSeq:          proto.Int64(msg.GetMsgSeq()),
-					ProtocolVersion: proto.Uint32(2),
-					GameName:        proto.String(v.req.game),
-					SenderId:        proto.Int32(v.playerID),
-					ReceiverId:      proto.Int32(v.masterID),
-					Type:            &pb.GameMessage_Ack{Ack: &pb.GameMessage_AckMsg{}},
-				}
-				data, err := wire.EncodeDatagram(ack)
-				if err == nil {
-					err = u.Send(data, packet.From)
-				}
-				if err != nil {
-					log.Printf("viewer StateMsg ACK: %v", err)
-				}
-
-				if order > v.lastOrder {
-					v.lastOrder = order
-					v.lastFrameAt = now
-					v.req.draw(frame)
-				}
-				continue
-			}
-
-			if announcement := msg.GetAnnouncement(); announcement != nil {
-				result, accepted := browser.Accept(
-					now, packet.From, packet.Multicast, announcement,
-				)
-				if !accepted {
-					continue
-				}
-				for _, err := range result.Rejected {
-					log.Printf("announcement from %s: %v", packet.From, err)
-				}
-
-				if packet.Multicast {
-					cacheLANGameSizes(
-						sizes, packet.From, announcement, browser.Snapshot(now).Games,
-					)
-				}
-			}
-
-		case <-tick.C:
-			now := time.Now()
-			takeViewerExit(now)
-
-			if p := pendingLeave; p != nil {
-				switch {
-				case !now.Before(p.deadline):
-					log.Printf("viewer Leave not confirmed: %s", p.session.req.endpoint)
-					pendingLeave = nil
-				case !now.Before(p.retryAt):
-					p.retryAt = now.Add(100 * time.Millisecond)
-					if err := u.Send(p.data, p.session.req.endpoint); err != nil {
-						log.Printf("viewer Leave to %s: %v", p.session.req.endpoint, err)
-					}
-				}
-			}
-
-			if v := viewing; v != nil {
-				switch {
-				case v.lastOrder < 0 && !now.Before(v.firstDeadline):
-					viewing = nil
-					v.req.finish(fmt.Errorf("Join подтверждён, но первый кадр не пришёл"))
-				case v.lastOrder >= 0 &&
-					!v.lastFrameAt.IsZero() &&
-					now.Sub(v.lastFrameAt) >= 7*time.Second:
-					viewing = nil
-					v.req.finish(fmt.Errorf(
-						"от ведущего %s не было новых кадров 7 секунд",
-						v.req.endpoint,
-					))
-				}
-			}
-
-			if p := pendingJoin; p != nil {
-				switch {
-				case !now.Before(p.deadline):
-					pendingJoin = nil
-					p.req.finish(fmt.Errorf(
-						"ведущий %s не подтвердил Join за 3 секунды",
-						p.req.endpoint,
-					))
-				case !now.Before(p.retryAt):
-					p.retryAt = now.Add(100 * time.Millisecond)
-					if err := u.Send(p.data, p.req.endpoint); err != nil {
-						log.Printf("viewer Join to %s: %v", p.req.endpoint, err)
-					}
-				}
-			}
-
-			viewersChanged := hostJoins.expire(now, hosted)
-			if viewersChanged {
-				// recent может содержать записи даже после ACK последнего кадра,
-				// когда соответствующей записи в sent уже нет.
-				for endpoint := range hostStates.recent {
-					if _, active := hostJoins.ids[endpoint]; !active {
-						hostStates.forget(endpoint)
-					}
-				}
-				log.Printf("viewer timeout: active viewers=%d", len(hostJoins.ids))
-			}
-
-			if game := hosted.active.Load(); game == nil {
-				nextAnnounce = time.Time{}
-			} else if !now.Before(nextAnnounce) {
-				nextAnnounce = now.Add(time.Second)
-				outgoing := proto.Clone(game).(*pb.GameAnnouncement)
-				outgoing.Players = hostJoins.playersWithViewers(
-					outgoing, hosted.generation.Load(),
-				)
-
-				data, err := wire.EncodeDatagram(wire.NewAnnouncement(nextSeq(), outgoing))
-				if err != nil {
-					log.Printf("encode hosted announcement: %v", err)
-				} else {
-					for _, err := range u.Announce(data) {
-						log.Printf("broadcast hosted game: %v", err)
-					}
-				}
-			}
-
-			// Сначала публикуем новый кадр, если он есть. Только потом
-			// повторяем неподтверждённый, чтобы не пересылать вытесненный снимок.
-			hostStates.publish(hosted, &hostJoins, nextSeq, u.Send, viewersChanged)
-			hostStates.retry(now, hosted, &hostJoins, u.Send)
-
-			if _, err := browser.Poll(now, nextSeq, u.Send); err != nil {
-				log.Printf("course poll: %v", err)
-			}
-			if !now.Before(nextPublish) {
-				s := browser.Snapshot(now)
-				pruneGameSizes(sizes, s.Games)
-				publish(s)
-				nextPublish = now.Add(500 * time.Millisecond)
-			}
+			img.SetRGBA(p.X, p.Y, pixel)
 		}
 	}
-}
-
-func cacheLANGameSizes(
-	sizes map[catalogGameKey]catalogGameSize,
-	from netip.AddrPort,
-	announcement *pb.GameMessage_AnnouncementMsg,
-	live []discovery.Entry,
-) {
-	for _, game := range announcement.GetGames() {
-		cfg := game.GetConfig()
-		if cfg == nil {
-			continue
-		}
-		width, height := int(cfg.GetWidth()), int(cfg.GetHeight())
-		if width < 10 || width > 100 || height < 10 || height > 100 {
-			continue
-		}
-
-		key := catalogGameKey{endpoint: from, name: game.GetGameName()}
-		for _, e := range live {
-			if e.Source != discovery.Course && keyOf(e) == key {
-				sizes[key] = catalogGameSize{width: width, height: height}
-				break
-			}
-		}
-	}
-}
-
-func pruneGameSizes(
-	sizes map[catalogGameKey]catalogGameSize,
-	live []discovery.Entry,
-) {
-	keep := make(map[catalogGameKey]struct{}, len(live))
-	for _, e := range live {
-		if e.Source != discovery.Course {
-			keep[keyOf(e)] = struct{}{}
-		}
-	}
-	for key := range sizes {
-		if _, ok := keep[key]; !ok {
-			delete(sizes, key)
-		}
-	}
-}
-
-func resolveCourse(ctx context.Context, out chan<- netip.AddrPort) {
-	for {
-		query, cancel := context.WithTimeout(ctx, 2*time.Second)
-		ips, err := net.DefaultResolver.LookupNetIP(query, "ip4", courseHost)
-		cancel()
-
-		if ctx.Err() != nil {
-			return
-		}
-		if err == nil && len(ips) > 0 {
-			ep := netip.AddrPortFrom(ips[0].Unmap(), coursePort)
-			select {
-			case out <- ep:
-			case <-ctx.Done():
-			}
-			return
-		}
-
-		log.Printf("course DNS: no IPv4 address (err=%v); retrying in 5s", err)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(5 * time.Second):
-		}
-	}
-}
-
-func courseStatusText(s discovery.BrowserSnapshot) string {
-	switch {
-	case s.CourseResponding:
-		return "Сервер курса: отвечает по UDP"
-	case s.CourseResolved:
-		return "Сервер курса: адрес известен, свежего ответа нет"
-	default:
-		return "Сервер курса: IPv4-адрес ещё не получен"
-	}
-}
-
-func entryColumn(e discovery.Entry, col int) string {
-	switch col {
-	case 0:
-		return e.Name
-	case 1:
-		if e.Source == discovery.Course {
-			return "Сервер курса"
-		}
-		return "Локальная сеть"
-	case 2:
-		return e.Endpoint.String()
-	case 3:
-		return fmt.Sprintf("%d/6", e.Players)
-	case 4:
-		return fmt.Sprintf("%d/4", e.Snakes)
-	default:
-		return ""
-	}
+	return img
 }
