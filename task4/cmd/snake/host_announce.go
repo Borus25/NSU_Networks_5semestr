@@ -20,9 +20,11 @@ type hostedGames struct {
 	active     atomic.Pointer[pb.GameAnnouncement]
 	generation atomic.Uint64
 	frame      atomic.Pointer[hostedFrame]
+	commands   atomic.Pointer[hostedMatchCommands]
 }
 
 func (h *hostedGames) clear() {
+	h.commands.Store(nil)
 	if h.active.Swap(nil) != nil {
 		h.generation.Add(1)
 	}

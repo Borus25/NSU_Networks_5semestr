@@ -120,7 +120,7 @@ func showLocalMatch(
 	hosted *hostedGames,
 ) {
 	initial := match.Snapshot()
-	board := canvas.NewImageFromImage(matchFrame(initial))
+	board := canvas.NewImageFromImage(hostedMatchFrame(match.SnapshotAll()))
 	board.FillMode = canvas.ImageFillContain
 	board.ScaleMode = canvas.ImageScalePixels
 	board.SetMinSize(fyne.NewSize(300, 240))
@@ -133,10 +133,20 @@ func showLocalMatch(
 		}
 		hosted.update(name, player, cfg, s)
 		score.SetText(status)
-		board.Image = matchFrame(s)
+		board.Image = hostedMatchFrame(match.SnapshotAll())
 		board.Refresh()
 	}
 	draw(initial)
+
+	hosted.commands.Store(&hostedMatchCommands{
+		addSnake: func(id int32) error {
+			if err := match.AddSnake(id); err != nil {
+				return err
+			}
+			draw(match.Snapshot())
+			return nil
+		},
+	})
 
 	// Состояние матча и stopped доступны только из UI-потока.
 	// Таймер передаёт в него не больше одного ожидающего хода.
@@ -249,5 +259,53 @@ func matchFrame(s localgame.Snapshot) image.Image {
 		img.SetRGBA(p.X, p.Y, c)
 	}
 
+	return img
+}
+
+func hostedMatchFrame(s localgame.MatchSnapshot) image.Image {
+	img := image.NewRGBA(image.Rect(0, 0, s.Width, s.Height))
+
+	background := color.RGBA{R: 28, G: 32, B: 38, A: 255}
+	food := color.RGBA{R: 240, G: 87, B: 72, A: 255}
+	guestColors := [...]color.RGBA{
+		{R: 70, G: 140, B: 230, A: 255},
+		{R: 218, G: 151, B: 48, A: 255},
+		{R: 171, G: 101, B: 220, A: 255},
+	}
+
+	for y := 0; y < s.Height; y++ {
+		for x := 0; x < s.Width; x++ {
+			img.SetRGBA(x, y, background)
+		}
+	}
+	for _, p := range s.Food {
+		img.SetRGBA(p.X, p.Y, food)
+	}
+
+	for _, snake := range s.Snakes {
+		if !snake.Alive {
+			continue
+		}
+
+		body := color.RGBA{R: 45, G: 166, B: 95, A: 255}
+		if snake.PlayerID != localgame.HostPlayerID {
+			i := int(snake.PlayerID-2) % len(guestColors)
+			body = guestColors[i]
+		}
+
+		head := color.RGBA{
+			R: uint8((int(body.R) + 255) / 2),
+			G: uint8((int(body.G) + 255) / 2),
+			B: uint8((int(body.B) + 255) / 2),
+			A: 255,
+		}
+		for i, p := range snake.Body {
+			c := body
+			if i == 0 {
+				c = head
+			}
+			img.SetRGBA(p.X, p.Y, c)
+		}
+	}
 	return img
 }
