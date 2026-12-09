@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -138,7 +139,7 @@ func main() {
 	board.ScaleMode = canvas.ImageScalePixels
 	board.SetMinSize(fyne.NewSize(480, 360))
 	title := widget.NewLabel("")
-	roster := widget.NewLabel("")
+	roster := container.NewVBox()
 	foodInfo := widget.NewLabel("")
 	playAgain := widget.NewButton("Играть / вернуться", func() { send(command{kind: "status", status: pb.PlayerStatus_PLAYING}) })
 	watch := widget.NewButton("Смотреть / прекратить играть", func() { send(command{kind: "status", status: pb.PlayerStatus_VIEWING}) })
@@ -205,8 +206,16 @@ func main() {
 					content.Refresh()
 					title.SetText(state.Name)
 					foodInfo.SetText(fmt.Sprintf("Еда: фактически %d, цель %d | состояние %d", len(s.Game.Food), s.Game.FoodTarget, s.Order))
-					var lines []string
-					for _, p := range s.Game.Players {
+					players := append([]game.Player(nil), s.Game.Players...)
+					sort.Slice(players, func(i, j int) bool {
+						if players[i].Score != players[j].Score {
+							return players[i].Score > players[j].Score
+						}
+						return players[i].ID < players[j].ID
+					})
+
+					rows := make([]fyne.CanvasObject, 0, len(players))
+					for _, p := range players {
 						peer := s.Peers[p.ID]
 						status := "VIEWING"
 						if p.Status == game.Playing {
@@ -223,9 +232,22 @@ func main() {
 								watch.Disable()
 							}
 						}
-						lines = append(lines, fmt.Sprintf("%s%s\nID %d | %s\n%s | очки %d\n", p.Name, mark, p.ID, peer.Role.String(), status, p.Score))
+						dotColor := color.Color(color.Transparent)
+						if p.Status == game.Playing {
+							dotColor = playerColor(p.ID, state.Me)
+						}
+						dot := canvas.NewCircle(dotColor)
+						dot.StrokeColor = playerColor(p.ID, state.Me)
+						dot.StrokeWidth = 2
+						badge := container.NewGridWrap(fyne.NewSize(12, 12), dot)
+						label := widget.NewLabel(fmt.Sprintf(
+							"%s%s\nID %d | %s\n%s | очки %d",
+							p.Name, mark, p.ID, peer.Role.String(), status, p.Score,
+						))
+						rows = append(rows, container.NewHBox(badge, label))
 					}
-					roster.SetText(strings.Join(lines, "\n"))
+					roster.Objects = rows
+					roster.Refresh()
 					if peer, ok := s.Peers[state.Me]; ok && peer.Role == pb.NodeRole_MASTER {
 						invite.Enable()
 					} else {
@@ -244,6 +266,23 @@ func main() {
 	w.ShowAndRun()
 	cancel()
 }
+
+func playerColor(id, me game.PlayerID) color.RGBA {
+	if id == me {
+		return color.RGBA{R: 45, G: 166, B: 95, A: 255}
+	}
+
+	palette := [...]color.RGBA{
+		{R: 70, G: 140, B: 230, A: 255},  // синий
+		{R: 218, G: 151, B: 48, A: 255},  // янтарный
+		{R: 171, G: 101, B: 220, A: 255}, // фиолетовый
+		{R: 231, G: 111, B: 174, A: 255}, // розовый
+		{R: 62, G: 190, B: 205, A: 255},  // бирюзовый
+	}
+
+	return palette[int(id)%len(palette)]
+}
+
 func render(s game.Snapshot, me game.PlayerID) image.Image {
 	img := image.NewRGBA(image.Rect(0, 0, s.Width, s.Height))
 	for y := 0; y < s.Height; y++ {
@@ -254,12 +293,8 @@ func render(s game.Snapshot, me game.PlayerID) image.Image {
 	for _, p := range s.Food {
 		img.SetRGBA(p.X, p.Y, color.RGBA{R: 240, G: 87, B: 72, A: 255})
 	}
-	palette := []color.RGBA{{R: 70, G: 140, B: 230, A: 255}, {R: 218, G: 151, B: 48, A: 255}, {R: 171, G: 101, B: 220, A: 255}}
 	for _, snake := range s.Snakes {
-		c := palette[int(snake.PlayerID)%len(palette)]
-		if snake.PlayerID == me {
-			c = color.RGBA{R: 45, G: 166, B: 95, A: 255}
-		}
+		c := playerColor(snake.PlayerID, me)
 		for i, p := range snake.Body {
 			pixel := c
 			if i == 0 {
