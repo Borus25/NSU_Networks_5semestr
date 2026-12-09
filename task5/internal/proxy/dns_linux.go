@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"container/heap"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -35,6 +36,8 @@ type resolver struct {
 	// sendQueue holds queries whose datagram could not be sent yet (EAGAIN).
 	sendQueue []*dnsQuery
 
+	deadlines dnsDeadlineHeap
+
 	readBuf [1500]byte // UDP replies without EDNS are at most 512 bytes
 
 	onResolved func(s *session, ip netip.Addr, err error)
@@ -46,17 +49,66 @@ type dnsQuery struct {
 	packet   []byte
 	attempt  int // attempts sent so far
 	deadline time.Time
+	heapPos  int // индекс в куче + 1; 0 означает, что записи нет
 	queued   bool
 	sess     *session
 }
 
-const maxPendingQueries = 8192
+const (
+	maxPendingQueries = 8192
+	dnsFlushBatch     = 64
+)
 
 var (
 	errDNSTimeout     = errors.New("DNS: no reply after all attempts")
 	errDNSNoRecord    = errors.New("DNS: no A record")
 	errDNSSendTimeout = errors.New("DNS: timed out waiting to send query")
 )
+
+type dnsDeadlineHeap []*dnsQuery
+
+func (h dnsDeadlineHeap) Len() int { return len(h) }
+
+func (h dnsDeadlineHeap) Less(i, j int) bool {
+	return h[i].deadline.Before(h[j].deadline)
+}
+
+func (h dnsDeadlineHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].heapPos = i + 1
+	h[j].heapPos = j + 1
+}
+
+func (h *dnsDeadlineHeap) Push(x any) {
+	q := x.(*dnsQuery)
+	*h = append(*h, q)
+	q.heapPos = len(*h)
+}
+
+func (h *dnsDeadlineHeap) Pop() any {
+	last := len(*h) - 1
+	q := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	q.heapPos = 0
+	return q
+}
+
+func (r *resolver) setDNSDeadline(q *dnsQuery, deadline time.Time) {
+	q.deadline = deadline
+	if q.heapPos == 0 {
+		heap.Push(&r.deadlines, q)
+		return
+	}
+	heap.Fix(&r.deadlines, q.heapPos-1)
+}
+
+func (r *resolver) clearDNSDeadline(q *dnsQuery) {
+	if q.heapPos != 0 {
+		heap.Remove(&r.deadlines, q.heapPos-1)
+	}
+	q.deadline = time.Time{}
+}
 
 func newResolver(server netip.AddrPort, timeout time.Duration, attempts int, now time.Time) (*resolver, error) {
 	fd, err := newUDPConnected(server)
@@ -94,10 +146,8 @@ func (r *resolver) resolve(s *session, domain string, now time.Time) (uint16, er
 
 	id := r.allocID()
 	msg := dnsmessage.Message{
-		Header: dnsmessage.Header{
-			ID:               id,
-			RecursionDesired: true,
-		},
+		ID:               id,
+		RecursionDesired: true,
 		Questions: []dnsmessage.Question{{
 			Name:  name,
 			Type:  dnsmessage.TypeA,
@@ -129,6 +179,7 @@ func (r *resolver) cancel(id uint16) {
 	}
 
 	delete(r.pending, id)
+	r.clearDNSDeadline(q)
 	r.removeQueued(q)
 	q.sess = nil
 }
@@ -175,9 +226,9 @@ func (r *resolver) send(q *dnsQuery, now time.Time) error {
 	switch {
 	case err == nil:
 		r.markSent(q, time.Now())
-	case isTemporary(err):
+	case dnsWriteDeferred(err):
 		q.queued = true
-		q.deadline = now.Add(r.timeout)
+		r.setDNSDeadline(q, now.Add(r.timeout))
 		r.sendQueue = append(r.sendQueue, q)
 	default:
 		return fmt.Errorf("DNS: send query: %w", err)
@@ -189,12 +240,22 @@ func (r *resolver) send(q *dnsQuery, now time.Time) error {
 func (r *resolver) markSent(q *dnsQuery, now time.Time) {
 	q.queued = false
 	q.attempt++
-	q.deadline = now.Add(r.timeout)
+	r.setDNSDeadline(q, now.Add(r.timeout))
 }
 
 func (r *resolver) write(q *dnsQuery) error {
 	_, err := unix.Write(r.fd, q.packet)
+	if errors.Is(err, unix.ECONNREFUSED) {
+		// Ошибка общего UDP-сокета может относиться к предыдущей
+		// датаграмме. Повторяем запись не больше одного раза здесь.
+		_, err = unix.Write(r.fd, q.packet)
+	}
 	return err
+}
+
+func dnsWriteDeferred(err error) bool {
+	return err != nil &&
+		(isTemporary(err) || errors.Is(err, unix.ECONNREFUSED))
 }
 
 // wantWrite tells the loop whether to poll the UDP socket for POLLOUT.
@@ -211,10 +272,9 @@ func (r *resolver) wantWrite() bool {
 
 // flush is called on POLLOUT and sends queued datagrams.
 func (r *resolver) flush() {
-	for len(r.sendQueue) > 0 {
+	for processed := 0; processed < dnsFlushBatch && len(r.sendQueue) > 0; processed++ {
 		q := r.sendQueue[0]
 
-		// Проверка по указателю важна: DNS ID мог быть переиспользован.
 		if r.pending[q.id] != q || !q.queued {
 			r.popSendQueue()
 			continue
@@ -227,11 +287,14 @@ func (r *resolver) flush() {
 		}
 
 		err := r.write(q)
-		if err != nil && isTemporary(err) {
-			return // Оставляем голову очереди и её дедлайн без изменений.
+		if dnsWriteDeferred(err) {
+			// Оставляем датаграмму в голове очереди.
+			// Счётчик попыток и дедлайн не меняем.
+			return
 		}
 
 		r.popSendQueue()
+		q.queued = false
 
 		if err != nil {
 			r.finish(q, netip.Addr{}, fmt.Errorf("DNS: send query: %w", err))
@@ -385,6 +448,7 @@ func (r *resolver) finish(q *dnsQuery, ip netip.Addr, err error) {
 	}
 
 	delete(r.pending, q.id)
+	r.clearDNSDeadline(q)
 	r.removeQueued(q)
 
 	sess := q.sess
@@ -394,46 +458,34 @@ func (r *resolver) finish(q *dnsQuery, ip netip.Addr, err error) {
 
 // nextDeadline returns the earliest retry deadline, if any.
 func (r *resolver) nextDeadline() (time.Time, bool) {
-	var best time.Time
-	for _, q := range r.pending {
-		if best.IsZero() || q.deadline.Before(best) {
-			best = q.deadline
-		}
+	if len(r.deadlines) == 0 {
+		return time.Time{}, false
 	}
-	return best, !best.IsZero()
+	return r.deadlines[0].deadline, true
 }
 
 // expire retries timed-out queries or fails them after the last attempt.
 func (r *resolver) expire(now time.Time) {
-	type failure struct {
-		q   *dnsQuery
-		err error
-	}
-
-	var failed []failure
-
-	for _, q := range r.pending {
+	for len(r.deadlines) > 0 {
+		q := r.deadlines[0]
 		if now.Before(q.deadline) {
-			continue
+			return
 		}
+
+		// Снимаем старый таймер до повтора: send() может поставить новый.
+		r.clearDNSDeadline(q)
 
 		switch {
 		case q.queued:
-			failed = append(failed, failure{q, errDNSSendTimeout})
+			r.finish(q, netip.Addr{}, errDNSSendTimeout)
 
 		case q.attempt >= r.attempts:
-			failed = append(failed, failure{q, errDNSTimeout})
+			r.finish(q, netip.Addr{}, errDNSTimeout)
 
 		default:
 			if err := r.send(q, now); err != nil {
-				failed = append(failed, failure{q, err})
+				r.finish(q, netip.Addr{}, err)
 			}
-		}
-	}
-
-	for _, f := range failed {
-		if r.pending[f.q.id] == f.q {
-			r.finish(f.q, netip.Addr{}, f.err)
 		}
 	}
 }

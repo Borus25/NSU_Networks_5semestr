@@ -148,8 +148,7 @@ func (s *session) clientEvents() int16 {
 
 	// После POLLHUP не держим fd в poll только ради записи:
 	// обработчик HUP сам делает последнюю неблокирующую попытку.
-	if !s.clientHUP && !s.clientShut &&
-		s.state != stLinger && s.r2c.Len() > 0 {
+	if !s.clientShut && s.state != stLinger && s.r2c.Len() > 0 {
 		ev |= unix.POLLOUT
 	}
 
@@ -169,7 +168,7 @@ func (s *session) remoteEvents() int16 {
 		if !s.remoteEOF && s.r2c.Free() > 0 {
 			ev |= unix.POLLIN
 		}
-		if !s.remoteHUP && !s.remoteShut && s.c2r.Len() > 0 {
+		if !s.remoteShut && s.c2r.Len() > 0 {
 			ev |= unix.POLLOUT
 		}
 		return ev
@@ -320,8 +319,9 @@ func (s *session) advanceHandshake() {
 
 func (s *session) startTarget(req request) {
 	now := s.srv.now
-	s.deadline = time.Time{}
+	s.setDeadline(time.Time{})
 	s.dstPort = req.port
+
 	if req.domain != "" {
 		s.target = req.domain + ":" + strconv.Itoa(int(req.port))
 	} else {
@@ -339,8 +339,50 @@ func (s *session) startTarget(req request) {
 		s.fail(repHostUnreachable, err.Error())
 		return
 	}
+
 	s.state = stResolving
 	s.dnsPending, s.dnsID = true, id
+}
+
+func (s *session) connectTo(ip netip.Addr) {
+	s.dst = netip.AddrPortFrom(ip, s.dstPort)
+
+	fd, done, err := startConnect(s.dst)
+	if err != nil {
+		s.fail(connectErrorToRep(err), "connect "+s.dst.String()+": "+err.Error())
+		return
+	}
+
+	s.remote = fd
+	if done {
+		s.onConnected()
+		return
+	}
+
+	s.state = stConnecting
+	s.setDeadline(s.srv.now.Add(s.srv.opts.ConnectTimeout))
+}
+
+func (s *session) onConnected() {
+	s.state = stRelay
+	s.setDeadline(time.Time{})
+
+	s.r2c.Append(encodeReply(repSucceeded, localAddr(s.remote)))
+	s.srv.logf("#%d %s -> %s (%s) connected", s.id, s.peer, s.target, s.dst)
+	s.srv.emit(s, EventConnected, repSucceeded, "")
+
+	s.bytesUp += uint64(s.c2r.Len())
+	s.flushToClient()
+	if s.closed {
+		return
+	}
+
+	s.flushToRemote()
+	if s.closed {
+		return
+	}
+
+	s.checkDone()
 }
 
 // onResolved is the resolver callback.
@@ -356,63 +398,28 @@ func (s *session) onResolved(ip netip.Addr, err error) {
 	s.connectTo(ip)
 }
 
-func (s *session) connectTo(ip netip.Addr) {
-	s.dst = netip.AddrPortFrom(ip, s.dstPort)
-	fd, done, err := startConnect(s.dst)
-	if err != nil {
-		s.fail(connectErrorToRep(err), "connect "+s.dst.String()+": "+err.Error())
-		return
-	}
-	s.remote = fd
-	if done {
-		s.onConnected()
-		return
-	}
-	s.state = stConnecting
-	s.deadline = s.srv.now.Add(s.srv.opts.ConnectTimeout)
-}
-
-func (s *session) onConnected() {
-	s.state = stRelay
-	s.deadline = time.Time{}
-	s.r2c.Append(encodeReply(repSucceeded, localAddr(s.remote)))
-	s.srv.logf("#%d %s -> %s (%s) connected", s.id, s.peer, s.target, s.dst)
-	s.srv.emit(s, EventConnected, repSucceeded, "")
-
-	// Bytes pipelined by the client after CONNECT already count as upload.
-	s.bytesUp += uint64(s.c2r.Len())
-	s.flushToClient()
-	if s.closed {
-		return
-	}
-
-	s.flushToRemote()
-	if s.closed {
-		return
-	}
-
-	s.checkDone()
-}
-
 // flushToClient performs one write of r2c to the client and applies the
 // state transitions that depend on r2c becoming empty.
 func (s *session) flushToClient() {
-	if s.closed || s.state == stLinger {
+	if s.closed || s.state == stLinger || s.clientShut {
 		return
 	}
 
 	if s.r2c.Len() > 0 {
-		if _, err := s.r2c.WriteTo(s.client); err != nil && !isTemporary(err) {
+		before := s.r2c.Len()
+		_, err := s.r2c.WriteTo(s.client)
+		if err != nil && !isTemporary(err) {
 			s.close("client write: " + err.Error())
 			return
 		}
-	}
 
-	if s.r2c.Len() > 0 {
-		if s.clientHUP {
-			s.close("client hangup with undeliverable output")
+		after := s.r2c.Len()
+		if after > 0 {
+			if s.clientHUP && after == before {
+				s.close("client hangup: write made no progress")
+			}
+			return
 		}
-		return
 	}
 
 	switch s.state {
@@ -424,7 +431,6 @@ func (s *session) flushToClient() {
 				s.close("client shutdown(SHUT_WR): " + err.Error())
 				return
 			}
-
 			s.clientShut = true
 			s.checkDone()
 		}
@@ -524,25 +530,27 @@ func (s *session) flushToRemote() {
 	}
 
 	if s.c2r.Len() > 0 {
-		if _, err := s.c2r.WriteTo(s.remote); err != nil && !isTemporary(err) {
+		before := s.c2r.Len()
+		_, err := s.c2r.WriteTo(s.remote)
+		if err != nil && !isTemporary(err) {
 			s.close("remote write: " + err.Error())
+			return
+		}
+
+		after := s.c2r.Len()
+		if after > 0 {
+			if s.remoteHUP && after == before {
+				s.close("remote hangup: write made no progress")
+			}
 			return
 		}
 	}
 
-	if s.c2r.Len() > 0 {
-		if s.remoteHUP {
-			s.close("remote hangup with undeliverable output")
-		}
-		return
-	}
-
-	if s.c2r.Len() == 0 && s.clientEOF {
+	if s.clientEOF {
 		if err := unix.Shutdown(s.remote, unix.SHUT_WR); err != nil {
 			s.close("remote shutdown(SHUT_WR): " + err.Error())
 			return
 		}
-
 		s.remoteShut = true
 		s.checkDone()
 	}
@@ -570,16 +578,14 @@ func (s *session) fail(rep byte, reason string) {
 func (s *session) closeWithReply(reply []byte, reason string) {
 	s.cancelDNS()
 	s.closeRemote()
-	s.c2r.Consume(s.c2r.Len()) // nothing from the client matters any more
+	s.c2r.Consume(s.c2r.Len())
 	s.r2c.Append(reply)
+
 	s.state = stClosing
-	s.deadline = s.srv.now.Add(s.srv.opts.CloseTimeout)
+	s.setDeadline(s.srv.now.Add(s.srv.opts.CloseTimeout))
 	s.flushToClient()
 }
 
-// beginLinger: the reply is fully written. Send FIN and read until the
-// client closes too. Closing a socket that still has unread input makes
-// Linux send RST, which may destroy the reply before the client reads it.
 func (s *session) beginLinger() {
 	if err := unix.Shutdown(s.client, unix.SHUT_WR); err != nil {
 		s.close("client shutdown(SHUT_WR) before linger: " + err.Error())
@@ -609,7 +615,7 @@ func (s *session) onTimeout() {
 	case stClosing, stLinger:
 		s.close("close timeout")
 	default:
-		s.deadline = time.Time{}
+		s.setDeadline(time.Time{})
 	}
 }
 
@@ -631,19 +637,24 @@ func (s *session) close(reason string) {
 	if s.closed {
 		return
 	}
+
 	s.closed = true
+	s.setDeadline(time.Time{})
+	s.srv.markDirty(s)
+
 	s.cancelDNS()
 	s.closeRemote()
-	unix.Close(s.client)
+	_ = unix.Close(s.client)
 	s.client = -1
 	delete(s.srv.sessions, s.id)
 
-	s.srv.logf("#%d %s -> %s closed: %s (up %d B, down %d B, %s)",
+	s.srv.logf(
+		"#%d %s -> %s closed: %s (up %d B, down %d B, %s)",
 		s.id, s.peer, s.target, reason, s.bytesUp, s.bytesDown,
-		s.srv.now.Sub(s.started).Round(time.Millisecond))
+		s.srv.now.Sub(s.started).Round(time.Millisecond),
+	)
 	s.srv.emit(s, EventClosed, 0, reason)
 }
-
 func (s *session) String() string {
 	return fmt.Sprintf("#%d[%s]", s.id, s.state)
 }
