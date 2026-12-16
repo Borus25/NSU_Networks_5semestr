@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"syscall"
 
@@ -156,8 +157,15 @@ func (u *UDP) Announce(data []byte) []error {
 		return []error{wire.ErrDatagramTooLarge}
 	}
 
+	only := os.Getenv("SNAKE_LAN_IFACE")
+	matched := false
 	var failures []error
+
 	for _, iface := range u.interfaces {
+		if only != "" && iface.Name != only {
+			continue
+		}
+		matched = true
 		_, err := u.out.WriteTo(
 			data,
 			&ipv4.ControlMessage{IfIndex: iface.Index},
@@ -167,6 +175,14 @@ func (u *UDP) Announce(data []byte) []error {
 			failures = append(failures, fmt.Errorf("%s: send multicast: %w", iface.Name, err))
 		}
 	}
+
+	if only != "" && !matched {
+		failures = append(failures, fmt.Errorf(
+			"SNAKE_LAN_IFACE=%q: нет подходящего IPv4 multicast-интерфейса",
+			only,
+		))
+	}
+
 	return failures
 }
 

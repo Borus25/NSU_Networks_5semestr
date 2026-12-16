@@ -3,18 +3,22 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"time"
 
-	"google.golang.org/protobuf/proto"
 	pb "task4/internal/protocol"
 	"task4/internal/wire"
+
+	"google.golang.org/protobuf/proto"
 )
 
 const retryDelay = 100 * time.Millisecond
 const deadDelay = time.Second
 const maxWindows = 128
+
+var errReliableFull = errors.New("reliable queue full")
 
 type wireKey struct {
 	game string
@@ -139,7 +143,7 @@ func (r *reliability) queue(ep netip.AddrPort, m *pb.GameMessage, kind string, s
 		}
 	}
 	if count >= 64 {
-		return fmt.Errorf("reliable queue full for %s", ep)
+		return fmt.Errorf("%w for %s", errReliableFull, ep)
 	}
 	r.pending[k] = &pending{msg: proto.Clone(m).(*pb.GameMessage), bytes: b, kind: kind, created: time.Now(), at: time.Now().Add(retryDelay)}
 	r.transmit(ep, b, send)

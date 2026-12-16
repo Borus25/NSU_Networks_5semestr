@@ -1,9 +1,8 @@
-//go:build linux
-
 package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"math"
 	"math/rand"
@@ -13,12 +12,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"google.golang.org/protobuf/proto"
 	"task4/internal/discovery"
 	"task4/internal/game"
 	pb "task4/internal/protocol"
 	"task4/internal/transport"
 	"task4/internal/wire"
+
+	"google.golang.org/protobuf/proto"
 )
 
 type command struct {
@@ -49,7 +49,15 @@ type joining struct {
 	recovered                        bool
 	request                          *pb.GameMessage
 }
+type deferredRole struct {
+	sender, receiver *pb.NodeRole
+	order            int32
+}
+
 type session struct {
+	deferredStatus         *pb.PlayerStatus
+	deferredRoles          map[game.PlayerID]deferredRole
+	leavePeer              game.PlayerID
 	name                   string
 	cfg                    *pb.GameConfig
 	me, master             game.PlayerID
@@ -66,6 +74,11 @@ type session struct {
 	leaveStage             string
 	leaveSeq               int64
 	roleOrder              int32
+	statusCheck            *statusCheck
+}
+type statusCheck struct {
+	want       pb.PlayerStatus
+	afterOrder int32
 }
 type node struct {
 	u                *transport.UDP
@@ -103,13 +116,42 @@ func (n *node) message() *pb.GameMessage {
 	}
 	return m
 }
-func (n *node) queue(ep netip.AddrPort, m *pb.GameMessage, kind string) {
+func (n *node) queue(ep netip.AddrPort, m *pb.GameMessage, kind string) error {
 	if n.exit {
-		return
+		return context.Canceled
 	}
-	if err := n.r.queue(ep, m, kind, n.u.Send); err != nil {
+	s := n.session
+	var expired *statusCheck
+
+	if s != nil && !s.isMaster() && !s.leaving && ep == s.masterEndpoint() {
+		for k, p := range n.r.pending {
+			if k.ep != ep || k.game != m.GetGameName() ||
+				p.kind != "status" || k.seq > m.GetMsgSeq()-1024 {
+				continue
+			}
+
+			if change := p.msg.GetPlayerStatusChange(); change != nil {
+				expired = &statusCheck{
+					want:       change.GetStatus(),
+					afterOrder: s.state.Order,
+				}
+				break
+			}
+		}
+	}
+
+	err := n.r.queue(ep, m, kind, n.u.Send)
+	if err != nil && !errors.Is(err, errReliableFull) {
 		n.fail(err.Error())
+		return err
 	}
+
+	if expired != nil {
+		s.statusCheck = expired
+		n.info = "Ответ на смену статуса не получен; ждём свежий снимок"
+	}
+
+	return err
 }
 func (n *node) plain(ep netip.AddrPort, m *pb.GameMessage) []byte {
 	if n.exit {
@@ -164,7 +206,13 @@ func (n *node) reply(ep netip.AddrPort, in *pb.GameMessage, id game.PlayerID, pr
 		}
 		m.MsgSeq = proto.Int64(n.number())
 		m.Type = &pb.GameMessage_Error{Error: &pb.GameMessage_ErrorMsg{ErrorMessage: proto.String(text), RequestSeq: proto.Int64(in.GetMsgSeq())}}
-		n.queue(ep, m, "error")
+		if err := n.queue(ep, m, "error"); err != nil {
+			return
+		}
+		if p := n.r.pending[wireKey{m.GetGameName(), ep, m.GetMsgSeq()}]; p != nil {
+			n.r.remember(in.GetGameName(), ep, in, p.bytes)
+		}
+		return
 	}
 	b := n.plain(ep, m)
 	n.r.remember(in.GetGameName(), ep, in, b)
@@ -205,10 +253,41 @@ func (n *node) chooseDeputy() (game.PlayerID, bool) {
 }
 func (n *node) roleNotice(id game.PlayerID, sender, receiver *pb.NodeRole, order int32) {
 	s := n.session
+	if s == nil {
+		return
+	}
+	if s.deferredRoles == nil {
+		s.deferredRoles = make(map[game.PlayerID]deferredRole)
+	}
+	if prev, ok := s.deferredRoles[id]; ok && prev.sender != nil && receiver != nil {
+		sender = prev.sender
+	}
+	s.deferredRoles[id] = deferredRole{sender, receiver, order}
+	n.flushRole(id)
+}
+
+func (n *node) flushRole(id game.PlayerID) {
+	s := n.session
+	if s == nil || !s.isMaster() || s.leaving {
+		return
+	}
+	role, ok := s.deferredRoles[id]
+	if !ok {
+		return
+	}
+	p, exists := s.state.Peers[id]
+	if !exists || (role.receiver != nil && p.Role != *role.receiver) {
+		delete(s.deferredRoles, id)
+		return
+	}
 	m := n.message()
 	m.ReceiverId = proto.Int32(int32(id))
-	m.Type = &pb.GameMessage_NodeRoleChange{NodeRoleChange: &pb.GameMessage_NodeRoleChangeMsg{SenderRole: sender, ReceiverRole: receiver, StateOrder: proto.Int32(order)}}
-	n.queue(s.state.Peers[id].Endpoint, m, "role")
+	m.Type = &pb.GameMessage_NodeRoleChange{NodeRoleChange: &pb.GameMessage_NodeRoleChangeMsg{
+		SenderRole: role.sender, ReceiverRole: role.receiver, StateOrder: proto.Int32(role.order),
+	}}
+	if n.queue(p.Endpoint, m, "role") == nil {
+		delete(s.deferredRoles, id)
+	}
 }
 func (n *node) publish(changed bool) {
 	s := n.session
@@ -231,6 +310,9 @@ func (n *node) publish(changed bool) {
 	if assigned {
 		role := pb.NodeRole_DEPUTY
 		n.roleNotice(id, nil, &role, s.state.Order)
+		if n.session != s || n.exit {
+			return
+		}
 	}
 	payload, err := wire.EncodeState(s.state, s.me)
 	if err != nil {
@@ -242,9 +324,15 @@ func (n *node) publish(changed bool) {
 			continue
 		}
 		m := n.message()
+		if n.session != s || n.exit {
+			return
+		}
 		m.ReceiverId = proto.Int32(int32(id))
 		m.Type = &pb.GameMessage_State{State: &pb.GameMessage_StateMsg{State: payload}}
 		n.queue(p.Endpoint, m, "state")
+		if n.session != s || n.exit {
+			return
+		}
 	}
 }
 func (n *node) announce(to netip.AddrPort) {
@@ -384,6 +472,15 @@ func (n *node) status(status pb.PlayerStatus) {
 		n.publish(old.Status != game.PlayerStatus(status))
 		return
 	}
+	if s.deferredStatus != nil {
+		n.info = "Предыдущий запрос ждёт места в очереди"
+		return
+	}
+	if s.statusCheck != nil {
+		n.info = "Дождись свежего снимка после предыдущего запроса"
+		return
+	}
+
 	for k, p := range n.r.pending {
 		if k.ep == s.masterEndpoint() && p.kind == "status" {
 			n.err = "Предыдущая смена статуса ещё ожидает ответа"
@@ -393,7 +490,10 @@ func (n *node) status(status pb.PlayerStatus) {
 	m := n.message()
 	m.ReceiverId = proto.Int32(int32(s.master))
 	m.Type = &pb.GameMessage_PlayerStatusChange{PlayerStatusChange: &pb.GameMessage_PlayerStatusChangeMsg{Status: status.Enum()}}
-	n.queue(s.masterEndpoint(), m, "status")
+	if errors.Is(n.queue(s.masterEndpoint(), m, "status"), errReliableFull) {
+		s.deferredStatus = status.Enum()
+		n.info = "Смена статуса ждёт места в очереди"
+	}
 }
 func (n *node) leave(quit bool) {
 	s := n.session
@@ -412,31 +512,69 @@ func (n *node) leave(quit bool) {
 	}
 	s.leaving = true
 	s.quit = quit
-	s.leaveAt = time.Now()
+	s.leavePeer = s.master
+	s.leaveStage = "queue-leave"
 	n.info = "Выход…"
 	if s.isMaster() {
-		deputy := s.deputy()
-		if deputy == 0 {
+		s.leavePeer = s.deputy()
+		if s.leavePeer == 0 {
 			n.finish()
 			return
 		}
-		n.publish(false)
-		for k, p := range n.r.pending {
-			if k.ep == s.state.Peers[deputy].Endpoint && p.kind == "state" {
-				s.leaveSeq = k.seq
-				s.leaveStage = "snapshot"
-				return
-			}
+		s.leaveStage = "queue-snapshot"
+	}
+	n.flushLeave(time.Now())
+}
+
+func (n *node) flushLeave(now time.Time) {
+	s := n.session
+	if s == nil || !s.leaving {
+		return
+	}
+	stage := s.leaveStage
+	switch stage {
+	case "snapshot", "transfer", "leave":
+		if now.Sub(s.leaveAt) >= deadDelay {
+			n.finish()
 		}
+		return
+	}
+	peer, ok := s.state.Peers[s.leavePeer]
+	if !ok || now.Sub(s.received[peer.Endpoint]) >= deadDelay {
 		n.finish()
 		return
 	}
 	m := n.message()
-	m.ReceiverId = proto.Int32(int32(s.master))
-	m.Type = &pb.GameMessage_Leave{Leave: &pb.GameMessage_LeaveMsg{}}
-	s.leaveSeq = m.GetMsgSeq()
-	s.leaveStage = "leave"
-	n.queue(s.masterEndpoint(), m, "leave")
+	m.ReceiverId = proto.Int32(int32(s.leavePeer))
+	var kind, waiting string
+	switch stage {
+	case "queue-leave":
+		kind, waiting = "leave", "leave"
+		m.Type = &pb.GameMessage_Leave{Leave: &pb.GameMessage_LeaveMsg{}}
+	case "queue-snapshot":
+		kind, waiting = "handoff-state", "snapshot"
+		payload, err := wire.EncodeState(s.state, s.me)
+		if err != nil {
+			n.fail(err.Error())
+			return
+		}
+		m.Type = &pb.GameMessage_State{State: &pb.GameMessage_StateMsg{State: payload}}
+	case "queue-transfer":
+		if s.state.Order == math.MaxInt32 {
+			n.finish()
+			return
+		}
+		kind, waiting = "transfer", "transfer"
+		m.Type = &pb.GameMessage_NodeRoleChange{NodeRoleChange: &pb.GameMessage_NodeRoleChangeMsg{
+			SenderRole: pb.NodeRole_NORMAL.Enum(), ReceiverRole: pb.NodeRole_MASTER.Enum(),
+			StateOrder: proto.Int32(s.state.Order + 1),
+		}}
+	default:
+		return
+	}
+	if n.queue(peer.Endpoint, m, kind) == nil {
+		s.leaveStage, s.leaveSeq, s.leaveAt = waiting, m.GetMsgSeq(), now
+	}
 }
 func (n *node) command(c command) {
 	if c.kind == "quit" {
@@ -543,6 +681,7 @@ func (n *node) remove(id game.PlayerID) {
 	p := s.state.Peers[id]
 	s.match.RemovePlayer(id)
 	delete(s.state.Peers, id)
+	delete(s.deferredRoles, id)
 	delete(s.received, p.Endpoint)
 	delete(s.turns, id)
 	delete(s.steerSeq, id)
@@ -612,8 +751,11 @@ func (n *node) masterRequest(ep netip.AddrPort, m *pb.GameMessage) {
 		err := s.match.SetStatus(id, status)
 		n.reply(ep, m, id, err)
 		if err == nil {
-			delete(s.turns, id)
-			n.publish(player.Status != status)
+			changed := player.Status != status
+			if changed {
+				delete(s.turns, id)
+			}
+			n.publish(changed)
 		}
 	}
 }
@@ -732,9 +874,38 @@ func (n *node) applyState(ep netip.AddrPort, m *pb.GameMessage) bool {
 		s.state = decoded
 		s.roleOrder = decoded.Order
 		n.info = "Подключено"
+		n.reconcileStatus()
 	}
 	return true
 }
+
+func (n *node) reconcileStatus() {
+	s := n.session
+	if s == nil || s.statusCheck == nil {
+		return
+	}
+
+	check := s.statusCheck
+	if s.state.Order <= check.afterOrder {
+		return
+	}
+
+	for _, p := range s.state.Game.Players {
+		if p.ID != s.me {
+			continue
+		}
+
+		s.statusCheck = nil
+		if pb.PlayerStatus(p.Status) == check.want {
+			n.info = "Запрошенный статус виден в игровом состоянии"
+		} else {
+			n.info = "Текущий статус: " + pb.PlayerStatus(p.Status).String() +
+				"; результат запроса не подтверждён"
+		}
+		return
+	}
+}
+
 func (n *node) roleMessage(ep netip.AddrPort, m *pb.GameMessage) {
 	s := n.session
 	r := m.GetNodeRoleChange()
@@ -749,7 +920,7 @@ func (n *node) roleMessage(ep netip.AddrPort, m *pb.GameMessage) {
 	}
 	assignment := current && r.ReceiverRole != nil && r.GetReceiverRole() == pb.NodeRole_DEPUTY && (r.SenderRole == nil || r.GetSenderRole() == pb.NodeRole_MASTER)
 	transfer := current && r.SenderRole != nil && r.ReceiverRole != nil && r.GetSenderRole() == pb.NodeRole_NORMAL && r.GetReceiverRole() == pb.NodeRole_MASTER && s.deputy() == s.me
-	promotion := deputy && r.SenderRole != nil && r.GetSenderRole() == pb.NodeRole_MASTER && r.ReceiverRole == nil
+	promotion := deputy && r.SenderRole != nil && r.GetSenderRole() == pb.NodeRole_MASTER && (r.ReceiverRole == nil || r.GetReceiverRole() == pb.NodeRole_DEPUTY)
 	if !assignment && !transfer && !promotion {
 		return
 	}
@@ -759,22 +930,32 @@ func (n *node) roleMessage(ep netip.AddrPort, m *pb.GameMessage) {
 	if r.GetStateOrder() <= s.state.Order || r.GetStateOrder() <= s.roleOrder {
 		return
 	}
-	if assignment {
+	assignSelfDeputy := func() {
 		s.roleOrder = r.GetStateOrder()
-		if own, ok := s.state.Peers[s.me]; ok {
-			for id, p := range s.state.Peers {
-				if p.Role == pb.NodeRole_DEPUTY {
-					p.Role = pb.NodeRole_NORMAL
-					s.state.Peers[id] = p
-				}
+		for id, p := range s.state.Peers {
+			switch {
+			case id == s.master:
+				p.Role = pb.NodeRole_MASTER
+			case id == s.me:
+				p.Role = pb.NodeRole_DEPUTY
+			case p.Role == pb.NodeRole_DEPUTY || p.Role == pb.NodeRole_MASTER:
+				p.Role = pb.NodeRole_NORMAL
 			}
-			own.Role = pb.NodeRole_DEPUTY
-			s.state.Peers[s.me] = own
+			s.state.Peers[id] = p
 		}
-	} else if transfer {
-		n.promote(r.GetStateOrder())
-	} else if promotion {
+	}
+
+	switch {
+	case promotion:
+		// Сначала меняем s.master и переносим ожидающие запросы.
 		n.switchMaster(sender, ep)
+		if r.ReceiverRole != nil {
+			assignSelfDeputy()
+		}
+	case assignment:
+		assignSelfDeputy()
+	case transfer:
+		n.promote(r.GetStateOrder())
 	}
 }
 func (n *node) joinPacket(ep netip.AddrPort, m *pb.GameMessage) {
@@ -825,6 +1006,10 @@ func (n *node) joinPacket(ep netip.AddrPort, m *pb.GameMessage) {
 		return
 	}
 	if m.GetState() != nil {
+		if j.id == 0 {
+			return
+		}
+
 		payload := m.GetState().GetState()
 		found := false
 		for _, p := range payload.GetPlayers().GetPlayers() {
@@ -941,18 +1126,8 @@ func (n *node) packet(p transport.Packet) {
 		if s.leaving && m.GetMsgSeq() == s.leaveSeq {
 			switch s.leaveStage {
 			case "snapshot":
-				deputy := s.deputy()
-				if deputy == 0 || s.state.Order == math.MaxInt32 {
-					n.finish()
-					return
-				}
-				sender, receiver := pb.NodeRole_NORMAL, pb.NodeRole_MASTER
-				msg := n.message()
-				msg.ReceiverId = proto.Int32(int32(deputy))
-				msg.Type = &pb.GameMessage_NodeRoleChange{NodeRoleChange: &pb.GameMessage_NodeRoleChangeMsg{SenderRole: &sender, ReceiverRole: &receiver, StateOrder: proto.Int32(s.state.Order + 1)}}
-				s.leaveStage = "transfer"
-				s.leaveSeq = msg.GetMsgSeq()
-				n.queue(ep, msg, "transfer")
+				s.leaveStage = "queue-transfer"
+				n.flushLeave(now)
 			case "transfer", "leave":
 				n.finish()
 			}
@@ -1048,9 +1223,7 @@ func (n *node) timers(now time.Time) {
 	s := n.session
 	if s != nil {
 		if s.leaving {
-			if now.Sub(s.leaveAt) >= deadDelay {
-				n.finish()
-			}
+			n.flushLeave(now)
 		} else if s.isMaster() {
 			changed := false
 			for id, p := range s.state.Peers {
@@ -1083,6 +1256,19 @@ func (n *node) timers(now time.Time) {
 				n.switchMaster(deputy, s.state.Peers[deputy].Endpoint)
 			} else {
 				n.fail("Ведущий недоступен, доступного заместителя нет")
+			}
+		}
+	}
+	s = n.session
+	if s != nil && !s.leaving {
+		if want := s.deferredStatus; want != nil && s.statusCheck == nil {
+			s.deferredStatus = nil
+			n.status(*want)
+		}
+		for id := range s.deferredRoles {
+			n.flushRole(id)
+			if n.session != s {
+				break
 			}
 		}
 	}
