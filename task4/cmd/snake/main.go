@@ -202,6 +202,7 @@ func main() {
 					}
 				} else {
 					s := state.State
+					colors := rosterColors(s.Game.Players, state.Me)
 					content.Objects = []fyne.CanvasObject{matchScreen}
 					content.Refresh()
 					title.SetText(state.Name)
@@ -234,10 +235,10 @@ func main() {
 						}
 						dotColor := color.Color(color.Transparent)
 						if p.Status == game.Playing {
-							dotColor = playerColor(p.ID, state.Me)
+							dotColor = colors[p.ID]
 						}
 						dot := canvas.NewCircle(dotColor)
-						dot.StrokeColor = playerColor(p.ID, state.Me)
+						dot.StrokeColor = colors[p.ID]
 						dot.StrokeWidth = 2
 						badge := container.NewGridWrap(fyne.NewSize(12, 12), dot)
 						label := widget.NewLabel(fmt.Sprintf(
@@ -253,7 +254,7 @@ func main() {
 					} else {
 						invite.Disable()
 					}
-					board.Image = render(s.Game, state.Me)
+					board.Image = render(s.Game, colors)
 					board.Refresh()
 				}
 				if state.Exit {
@@ -267,10 +268,16 @@ func main() {
 	cancel()
 }
 
-func playerColor(id, me game.PlayerID) color.RGBA {
-	if id == me {
-		return color.RGBA{R: 45, G: 166, B: 95, A: 255}
+func rosterColors(players []game.Player, me game.PlayerID) map[game.PlayerID]color.RGBA {
+	otherIDs := make([]game.PlayerID, 0, len(players))
+	for _, p := range players {
+		if p.ID != me {
+			otherIDs = append(otherIDs, p.ID)
+		}
 	}
+	sort.Slice(otherIDs, func(i, j int) bool {
+		return otherIDs[i] < otherIDs[j]
+	})
 
 	palette := [...]color.RGBA{
 		{R: 70, G: 140, B: 230, A: 255},  // синий
@@ -280,10 +287,15 @@ func playerColor(id, me game.PlayerID) color.RGBA {
 		{R: 62, G: 190, B: 205, A: 255},  // бирюзовый
 	}
 
-	return palette[int(id)%len(palette)]
+	colors := make(map[game.PlayerID]color.RGBA, len(players))
+	colors[me] = color.RGBA{R: 45, G: 166, B: 95, A: 255}
+	for i, id := range otherIDs {
+		colors[id] = palette[i]
+	}
+	return colors
 }
 
-func render(s game.Snapshot, me game.PlayerID) image.Image {
+func render(s game.Snapshot, colors map[game.PlayerID]color.RGBA) image.Image {
 	img := image.NewRGBA(image.Rect(0, 0, s.Width, s.Height))
 	for y := 0; y < s.Height; y++ {
 		for x := 0; x < s.Width; x++ {
@@ -294,7 +306,7 @@ func render(s game.Snapshot, me game.PlayerID) image.Image {
 		img.SetRGBA(p.X, p.Y, color.RGBA{R: 240, G: 87, B: 72, A: 255})
 	}
 	for _, snake := range s.Snakes {
-		c := playerColor(snake.PlayerID, me)
+		c := colors[snake.PlayerID]
 		for i, p := range snake.Body {
 			pixel := c
 			if i == 0 {

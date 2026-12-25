@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sort"
 	"time"
 
 	pb "task4/internal/protocol"
@@ -17,6 +18,7 @@ import (
 const retryDelay = 100 * time.Millisecond
 const deadDelay = time.Second
 const maxWindows = 128
+const maxPendingPerPeer = 64
 
 var errReliableFull = errors.New("reliable queue full")
 
@@ -48,9 +50,11 @@ type pending struct {
 	kind    string
 }
 type reliability struct {
-	windows map[windowKey]*replayWindow
-	pending map[wireKey]*pending
-	sent    map[netip.AddrPort]time.Time
+	migrationError error
+	windows        map[windowKey]*replayWindow
+	pending        map[wireKey]*pending
+	migrating      map[wireKey]*pending
+	sent           map[netip.AddrPort]time.Time
 }
 
 func (r *reliability) init() {
@@ -119,6 +123,7 @@ func (r *reliability) queue(ep netip.AddrPort, m *pb.GameMessage, kind string, s
 	if err != nil {
 		return err
 	}
+	r.admitMigrated()
 	k := wireKey{m.GetGameName(), ep, m.GetMsgSeq()}
 	count := 0
 	for old, p := range r.pending {
@@ -131,18 +136,18 @@ func (r *reliability) queue(ep netip.AddrPort, m *pb.GameMessage, kind string, s
 		}
 		count++
 	}
-	if count >= 64 && kind != "state" && kind != "steer" && kind != "ping" {
+	if count >= maxPendingPerPeer && kind != "state" && kind != "steer" && kind != "ping" {
 		for old, p := range r.pending {
 			if old.ep == ep && (p.kind == "state" || p.kind == "steer" || p.kind == "ping") {
 				delete(r.pending, old)
 				count--
-				if count < 64 {
+				if count < maxPendingPerPeer {
 					break
 				}
 			}
 		}
 	}
-	if count >= 64 {
+	if count >= maxPendingPerPeer {
 		return fmt.Errorf("%w for %s", errReliableFull, ep)
 	}
 	r.pending[k] = &pending{msg: proto.Clone(m).(*pb.GameMessage), bytes: b, kind: kind, created: time.Now(), at: time.Now().Add(retryDelay)}
@@ -167,9 +172,15 @@ func (r *reliability) drop(ep netip.AddrPort) {
 			delete(r.pending, k)
 		}
 	}
+	for k := range r.migrating {
+		if k.ep == ep {
+			delete(r.migrating, k)
+		}
+	}
 	delete(r.sent, ep)
 }
 func (r *reliability) retry(now time.Time, send func([]byte, netip.AddrPort) error) {
+	r.admitMigrated()
 	for k, p := range r.pending {
 		if !now.Before(p.at) {
 			p.at = now.Add(retryDelay)
@@ -178,21 +189,76 @@ func (r *reliability) retry(now time.Time, send func([]byte, netip.AddrPort) err
 	}
 }
 func (r *reliability) migrate(name string, old, next netip.AddrPort, id int32) {
-	for k, p := range r.pending {
-		if k.game != name || k.ep != old {
-			continue
+	if old == next {
+		return
+	}
+	if r.migrating == nil {
+		r.migrating = make(map[wireKey]*pending)
+	}
+	moving := make(map[wireKey]*pending)
+	for _, source := range []map[wireKey]*pending{r.pending, r.migrating} {
+		for k, p := range source {
+			if k.game != name || k.ep != old {
+				continue
+			}
+			delete(source, k)
+			if p.kind != "ping" {
+				moving[wireKey{name, next, k.seq}] = p
+			}
 		}
-		delete(r.pending, k)
-		if p.kind == "ping" {
+	}
+	for k, p := range moving {
+		if r.pending[k] != nil || r.migrating[k] != nil {
 			continue
 		}
 		p.msg.ReceiverId = proto.Int32(id)
-		b, err := wire.EncodeDatagram(p.msg)
-		if err != nil {
+		// Never reuse bytes addressed to the previous MASTER.
+		p.bytes = nil
+		p.at = time.Time{}
+		r.migrating[k] = p
+	}
+	r.admitMigrated()
+}
+
+func (r *reliability) admitMigrated() {
+	if len(r.migrating) == 0 {
+		return
+	}
+	counts := make(map[netip.AddrPort]int)
+	for k := range r.pending {
+		counts[k.ep]++
+	}
+	keys := make([]wireKey, 0, len(r.migrating))
+	for k := range r.migrating {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i].seq < keys[j].seq })
+	for _, k := range keys {
+		if r.pending[k] != nil {
+			delete(r.migrating, k)
 			continue
 		}
-		p.bytes = b
-		p.at = time.Time{}
-		r.pending[wireKey{name, next, k.seq}] = p
+		if counts[k.ep] >= maxPendingPerPeer {
+			continue
+		}
+		p := r.migrating[k]
+		if p.bytes == nil {
+			if time.Now().Before(p.at) {
+				continue
+			}
+			b, err := wire.EncodeDatagram(p.msg)
+			if err != nil {
+				p.at = time.Now().Add(retryDelay)
+				if r.migrationError == nil {
+					r.migrationError = fmt.Errorf("перенос %s (seq=%d) к %s отложен: %w", p.kind, k.seq, k.ep, err)
+				}
+				continue
+			}
+			p.bytes = b
+			p.at = time.Time{}
+		}
+		r.pending[k] = p
+		delete(r.migrating, k)
+		counts[k.ep]++
 	}
 }

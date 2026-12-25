@@ -1,3 +1,5 @@
+//go:build linux
+
 package main
 
 import (
@@ -1302,6 +1304,10 @@ func (n *node) timers(now time.Time) {
 		}
 	}
 	n.r.retry(now, n.u.Send)
+	if err := n.r.migrationError; err != nil {
+		n.info = err.Error()
+		n.r.migrationError = nil
+	}
 	if !now.Before(n.nextUI) || n.exit {
 		n.nextUI = now.Add(100 * time.Millisecond)
 		n.emit(now)
