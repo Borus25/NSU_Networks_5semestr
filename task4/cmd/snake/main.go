@@ -82,7 +82,7 @@ func main() {
 			return
 		}
 		cfg := &pb.GameConfig{Width: proto.Int32(e.Width), Height: proto.Int32(e.Height), FoodStatic: proto.Int32(e.FoodStatic), StateDelayMs: proto.Int32(e.StateDelayMS)}
-		send(command{kind: "join", ep: e.Endpoint, name: e.Name, player: player.Text, cfg: cfg, status: status})
+		send(command{lan: e.Source == discovery.LAN, kind: "join", ep: e.Endpoint, name: e.Name, player: player.Text, cfg: cfg, status: status})
 	}
 	create := widget.NewButton("Создать LAN-игру", func() {
 		name := widget.NewEntry()
@@ -149,6 +149,11 @@ func main() {
 	content := container.NewStack(catalog)
 	w.SetContent(container.NewBorder(nil, info, nil, nil, content))
 	w.Canvas().SetOnTypedKey(func(e *fyne.KeyEvent) {
+		if e.Name == fyne.KeyF9 {
+			send(command{kind: "ghost"})
+			return
+		}
+
 		var d game.Direction
 		switch e.Name {
 		case fyne.KeyUp, fyne.KeyW:
@@ -315,6 +320,17 @@ func render(s game.Snapshot, colors map[game.PlayerID]color.RGBA) image.Image {
 				pixel.B = uint8((int(c.B) + 255) / 2)
 			}
 			img.SetRGBA(p.X, p.Y, pixel)
+		}
+	}
+	occupied := make(map[game.Cell]int)
+	for _, snake := range s.Snakes {
+		for _, cell := range snake.Body {
+			occupied[cell]++
+		}
+	}
+	for cell, count := range occupied {
+		if count > 1 {
+			img.SetRGBA(cell.X, cell.Y, color.RGBA{R: 220, G: 95, B: 245, A: 255})
 		}
 	}
 	return img

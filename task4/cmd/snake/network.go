@@ -10,7 +10,9 @@ import (
 	"math/rand"
 	"net"
 	"net/netip"
+	"os"
 	"sort"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +26,7 @@ import (
 )
 
 type command struct {
+	lan          bool
 	kind         string
 	name, player string
 	cfg          *pb.GameConfig
@@ -39,6 +42,7 @@ type screen struct {
 	Busy, Exit        bool
 }
 type joining struct {
+	ghostLAN                         bool
 	ep                               netip.AddrPort
 	name                             string
 	seq                              int64
@@ -57,6 +61,8 @@ type deferredRole struct {
 }
 
 type session struct {
+	ghostLAN               bool
+	ghost                  bool
 	deferredStatus         *pb.PlayerStatus
 	deferredRoles          map[game.PlayerID]deferredRole
 	leavePeer              game.PlayerID
@@ -316,7 +322,7 @@ func (n *node) publish(changed bool) {
 			return
 		}
 	}
-	payload, err := wire.EncodeState(s.state, s.me)
+	payload, err := wire.EncodeState(s.state, s.me, s.ghostLAN)
 	if err != nil {
 		n.fail("State: " + err.Error())
 		return
@@ -338,11 +344,14 @@ func (n *node) publish(changed bool) {
 	}
 }
 func (n *node) announce(to netip.AddrPort) {
+	if n.session != nil && n.session.ghostLAN && to.IsValid() && to == n.course {
+		return
+	}
 	s := n.session
 	if s == nil || !s.isMaster() {
 		return
 	}
-	payload, err := wire.EncodeState(s.state, s.me)
+	payload, err := wire.EncodeState(s.state, s.me, s.ghostLAN)
 	if err != nil {
 		n.fail(err.Error())
 		return
@@ -379,6 +388,11 @@ func localEndpoint(port uint16) netip.AddrPort {
 	return netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)
 }
 func (n *node) create(c command) {
+	ghostLAN := os.Getenv("SNAKE_CHEATS") == "1"
+	if ghostLAN && !strings.HasPrefix(c.name, "[GHOST] ") {
+		c.name = "[GHOST] " + c.name
+	}
+
 	if !validName(c.name, 32) || !validName(c.player, 24) || !configOK(c.cfg) {
 		n.err = "Некорректное имя или параметры"
 		return
@@ -397,7 +411,7 @@ func (n *node) create(c command) {
 	now := time.Now()
 	n.r = reliability{}
 	n.r.init()
-	n.session = &session{name: c.name, cfg: proto.Clone(c.cfg).(*pb.GameConfig), me: id, master: id, match: m, state: wire.State{Order: 0, Game: m.Snapshot(), Peers: map[game.PlayerID]wire.Peer{id: {Role: pb.NodeRole_MASTER, Type: pb.PlayerType_HUMAN, Endpoint: localEndpoint(n.u.LocalAddr().Port())}}}, turns: make(map[game.PlayerID]game.Direction), steerSeq: make(map[game.PlayerID]int64), statusSeq: make(map[game.PlayerID]int64), received: make(map[netip.AddrPort]time.Time), nextTick: now.Add(time.Duration(c.cfg.GetStateDelayMs()) * time.Millisecond)}
+	n.session = &session{ghostLAN: ghostLAN, name: c.name, cfg: proto.Clone(c.cfg).(*pb.GameConfig), me: id, master: id, match: m, state: wire.State{Order: 0, Game: m.Snapshot(), Peers: map[game.PlayerID]wire.Peer{id: {Role: pb.NodeRole_MASTER, Type: pb.PlayerType_HUMAN, Endpoint: localEndpoint(n.u.LocalAddr().Port())}}}, turns: make(map[game.PlayerID]game.Direction), steerSeq: make(map[game.PlayerID]int64), statusSeq: make(map[game.PlayerID]int64), received: make(map[netip.AddrPort]time.Time), nextTick: now.Add(time.Duration(c.cfg.GetStateDelayMs()) * time.Millisecond)}
 	n.publish(false)
 	n.info = "Матч создан"
 }
@@ -412,7 +426,7 @@ func (n *node) startJoin(c command) {
 	m := n.message()
 	m.GameName = proto.String(c.name)
 	m.Type = &pb.GameMessage_Join{Join: &pb.GameMessage_JoinMsg{GameName: proto.String(c.name), PlayerName: proto.String(c.player), RequestedStatus: c.status.Enum(), PlayerType: pb.PlayerType_HUMAN.Enum()}}
-	n.joining = &joining{ep: c.ep, name: c.name, seq: m.GetMsgSeq(), cfg: c.cfg, request: proto.Clone(m).(*pb.GameMessage), deadline: time.Now().Add(5 * time.Second)}
+	n.joining = &joining{ghostLAN: c.lan && c.ep != n.course && os.Getenv("SNAKE_CHEATS") == "1" && strings.HasPrefix(c.name, "[GHOST] "), ep: c.ep, name: c.name, seq: m.GetMsgSeq(), cfg: c.cfg, request: proto.Clone(m).(*pb.GameMessage), deadline: time.Now().Add(5 * time.Second)}
 	n.queue(c.ep, m, "join")
 	n.info = "Подключение…"
 }
@@ -555,7 +569,7 @@ func (n *node) flushLeave(now time.Time) {
 		m.Type = &pb.GameMessage_Leave{Leave: &pb.GameMessage_LeaveMsg{}}
 	case "queue-snapshot":
 		kind, waiting = "handoff-state", "snapshot"
-		payload, err := wire.EncodeState(s.state, s.me)
+		payload, err := wire.EncodeState(s.state, s.me, s.ghostLAN)
 		if err != nil {
 			n.fail(err.Error())
 			return
@@ -601,6 +615,14 @@ func (n *node) command(c command) {
 				n.startJoin(c)
 			}
 		}
+	case "ghost":
+		s := n.session
+		if s == nil || !s.isMaster() || !s.ghostLAN || s.leaving {
+			n.info = "F9: только ведущий LAN-матча [GHOST], созданного с SNAKE_CHEATS=1"
+			return
+		}
+		s.ghost = !s.ghost
+		return
 	case "steer":
 		n.steer(c.dir)
 	case "status":
@@ -608,6 +630,10 @@ func (n *node) command(c command) {
 	case "leave":
 		n.leave(false)
 	case "invite":
+		if n.session != nil && n.session.ghostLAN {
+			n.info = "В отладочный матч [GHOST] нельзя приглашать сервер курса"
+			return
+		}
 		if n.course.IsValid() {
 			n.announce(n.course)
 		} else {
@@ -784,7 +810,7 @@ func (n *node) promote(order int32) {
 		s.retired = make(map[netip.AddrPort]bool)
 	}
 	s.retired[oldEP] = true
-	m, err := game.RestoreMatch(s.state.Game, rand.New(rand.NewSource(time.Now().UnixNano())))
+	m, err := game.RestoreMatch(s.state.Game, rand.New(rand.NewSource(time.Now().UnixNano())), s.ghostLAN)
 	if err != nil {
 		n.fail("Восстановление: " + err.Error())
 		return
@@ -859,7 +885,7 @@ func (n *node) applyState(ep netip.AddrPort, m *pb.GameMessage) bool {
 	if !current && !candidate {
 		return false
 	}
-	decoded, err := wire.DecodeState(s.cfg, m.GetState().GetState(), sender, ep)
+	decoded, err := wire.DecodeState(s.cfg, m.GetState().GetState(), sender, ep, s.ghostLAN)
 	if err != nil {
 		return false
 	}
@@ -1023,7 +1049,7 @@ func (n *node) joinPacket(ep netip.AddrPort, m *pb.GameMessage) {
 			return
 		}
 		if j.cfg != nil {
-			if _, err := wire.DecodeState(j.cfg, payload, game.PlayerID(m.GetSenderId()), ep); err != nil {
+			if _, err := wire.DecodeState(j.cfg, payload, game.PlayerID(m.GetSenderId()), ep, j.ghostLAN); err != nil {
 				return
 			}
 		}
@@ -1048,7 +1074,7 @@ func (n *node) finishJoin() {
 		return
 	}
 	now := time.Now()
-	s := &session{name: j.name, cfg: proto.Clone(j.cfg).(*pb.GameConfig), me: j.id, master: j.master, state: wire.State{Order: -1, Peers: map[game.PlayerID]wire.Peer{j.master: {Role: pb.NodeRole_MASTER, Endpoint: j.ep}}}, received: map[netip.AddrPort]time.Time{j.ep: now}}
+	s := &session{ghostLAN: j.ghostLAN, name: j.name, cfg: proto.Clone(j.cfg).(*pb.GameConfig), me: j.id, master: j.master, state: wire.State{Order: -1, Peers: map[game.PlayerID]wire.Peer{j.master: {Role: pb.NodeRole_MASTER, Endpoint: j.ep}}}, received: map[netip.AddrPort]time.Time{j.ep: now}}
 	n.session = s
 	n.joining = nil
 	n.info = "Join подтверждён, ожидается состояние"
@@ -1077,6 +1103,7 @@ func (n *node) packet(p transport.Packet) {
 				if g.GetGameName() == j.name && configOK(g.GetConfig()) {
 					n.r.drop(j.ep)
 					j.ep = ep
+					j.ghostLAN = j.ghostLAN && p.Multicast && ep != n.course
 					j.cfg = proto.Clone(g.GetConfig()).(*pb.GameConfig)
 					j.deadline = now.Add(5 * time.Second)
 					j.searching = false
@@ -1238,7 +1265,11 @@ func (n *node) timers(now time.Time) {
 				n.publish(true)
 			}
 			if n.session != nil && !now.Before(s.nextTick) {
-				s.match.Tick(s.turns)
+				if s.ghostLAN && s.ghost {
+					s.match.TickGhost(s.turns, s.me)
+				} else {
+					s.match.Tick(s.turns)
+				}
 				clear(s.turns)
 				s.nextTick = s.nextTick.Add(time.Duration(s.cfg.GetStateDelayMs()) * time.Millisecond)
 				if !s.nextTick.After(now) {
@@ -1316,6 +1347,17 @@ func (n *node) timers(now time.Time) {
 func (n *node) emit(now time.Time) {
 	out := screen{Rows: n.cat.List(now), Info: n.info, Error: n.err, Busy: n.session != nil || n.joining != nil, Exit: n.exit}
 	if s := n.session; s != nil {
+		if s.ghostLAN {
+			label := "LAN [GHOST] — изменённые правила"
+			if s.isMaster() {
+				if s.ghost {
+					label += " | F9: призрак ВКЛ"
+				} else {
+					label += " | F9: призрак ВЫКЛ"
+				}
+			}
+			out.Info = label + " | " + out.Info
+		}
 		detached := s.state
 		detached.Peers = make(map[game.PlayerID]wire.Peer, len(s.state.Peers))
 		for id, p := range s.state.Peers {

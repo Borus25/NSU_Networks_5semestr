@@ -6,8 +6,8 @@ import (
 	"math/rand"
 )
 
-// RestoreMatch restores a detached snapshot. Network topology is validated by wire.DecodeState.
-func RestoreMatch(s Snapshot, rng *rand.Rand) (*Match, error) {
+func RestoreMatch(s Snapshot, rng *rand.Rand, allowOverlap ...bool) (*Match, error) {
+	ghostLAN := len(allowOverlap) == 1 && allowOverlap[0]
 	b, err := NewBoard(s.Width, s.Height)
 	if err != nil {
 		return nil, err
@@ -42,8 +42,9 @@ func RestoreMatch(s Snapshot, rng *rand.Rand) (*Match, error) {
 		if head != s.Body[0] {
 			return nil, fmt.Errorf("invalid head direction")
 		}
+		own := make(map[Cell]bool)
 		for i, c := range s.Body {
-			if b.Wrap(c) != c || used[c] {
+			if b.Wrap(c) != c || own[c] || (used[c] && !ghostLAN) {
 				return nil, fmt.Errorf("invalid occupied cell")
 			}
 			if i > 0 {
@@ -58,6 +59,7 @@ func RestoreMatch(s Snapshot, rng *rand.Rand) (*Match, error) {
 					return nil, fmt.Errorf("nonadjacent body")
 				}
 			}
+			own[c] = true
 			used[c] = true
 		}
 		m.snakes[s.PlayerID] = Snake{Dir: s.Dir, Body: append([]Cell(nil), s.Body...)}
@@ -77,8 +79,6 @@ func RestoreMatch(s Snapshot, rng *rand.Rand) (*Match, error) {
 	}
 	return m, nil
 }
-
-// CanAddPlaying tests placement without changing food, players, or ID allocation.
 func (m *Match) CanAddPlaying() bool {
 	if len(m.players) >= MaxPlayers || m.nextPlayerID >= PlayerID(math.MaxInt32) {
 		return false
